@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -177,19 +178,21 @@ func TestAProjectARunUsesIsBoundedAllTheSame(t *testing.T) {
 // A run that starts while an entry of its image is evicted waits for that entry's claim.
 func TestARunWaitsForTheEvictionOfAnEntry(t *testing.T) {
 	t.Parallel()
-	use := imagecache.New()
-	key := imagecache.Key(uuid.Must(uuid.NewV7()), "x")
-	release, claimed := use.ClaimEviction(key)
-	require.True(t, claimed)
-	acquired := make(chan error, 1)
-	go func() { acquired <- use.Acquire(context.WithoutCancel(t.Context()), uuid.Must(uuid.NewV7()), key) }()
-	select {
-	case err := <-acquired:
-		t.Fatalf("the run took its caches during the eviction of an entry (%v)", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	release()
-	require.NoError(t, <-acquired)
+	synctest.Test(t, func(t *testing.T) {
+		use := imagecache.New()
+		key := imagecache.Key(uuid.Must(uuid.NewV7()), "x")
+		release, claimed := use.ClaimEviction(key)
+		require.True(t, claimed)
+		acquired := make(chan error, 1)
+		go func() { acquired <- use.Acquire(context.WithoutCancel(t.Context()), uuid.Must(uuid.NewV7()), key) }()
+		select {
+		case err := <-acquired:
+			t.Fatalf("the run took its caches during the eviction of an entry (%v)", err)
+		case <-time.After(time.Hour): // the bubble's: it passes once the run waits
+		}
+		release()
+		require.NoError(t, <-acquired)
+	})
 }
 
 // A run that began before an entry was an hour old may have looked it up without Go marking it,

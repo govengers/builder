@@ -51,12 +51,19 @@ func (a scheduledAgents) started(t *testing.T) uuid.UUID {
 	return testapplication.Receive(t, a.starts, testapplication.AwaitDeadline, "starts")
 }
 
-func (a scheduledAgents) requireNoStart(t *testing.T) {
+// requireNoStart requires that exactly waiting runs wait in the scheduler and that none started. A
+// run it was offered and may give a slot leaves the waiting in the same step, so once that many
+// wait, a run that was to start has not: a run still on its way to the scheduler does not count yet.
+func (a scheduledAgents) requireNoStart(t *testing.T, waiting int) {
 	t.Helper()
+	require.Eventually(t, func() bool {
+		_, queued := a.scheduler.Counts()
+		return queued == waiting
+	}, testapplication.AwaitDeadline, 5*time.Millisecond)
 	select {
 	case run := <-a.starts:
 		t.Fatalf("run %s started", run)
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 }
 
@@ -107,7 +114,7 @@ func TestNoRunStartsBeforeTheLimitsWereRead(t *testing.T) {
 	run := requestRef(t, application, commit)
 	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "outcome": "success"})
-	agents.requireNoStart(t)
+	agents.requireNoStart(t, 1)
 	retry()
 	require.Equal(t, run, agents.started(t))
 }
@@ -143,7 +150,7 @@ func TestAResumeReadsTheLimitsBeforeAnyRunStarts(t *testing.T) {
 	require.NoError(t, dispatcher.Resume(context.WithoutCancel(t.Context())))
 
 	agents.started(t)
-	agents.requireNoStart(t)
+	agents.requireNoStart(t, 1)
 }
 
 func same(agent *testapplication.FakeAgent) func() *testapplication.FakeAgent {
@@ -390,10 +397,10 @@ func (fixture unrecovered) changeLimit(t *testing.T, limit int) {
 func TestARaisedLimitWaitsForTheRecoveryOfTheSplitRuns(t *testing.T) {
 	t.Parallel()
 	fixture, _ := failResync(t, resyncFailing{former: 1, next: 2, runs: 3, passing: 1})
-	fixture.agents.requireNoStart(t)
+	fixture.agents.requireNoStart(t, 2)
 	fixture.changeLimit(t, 3)
 	fixture.application.Events.AwaitFields(t, map[string]string{"name": "run.limits", "outcome": "success"})
-	fixture.agents.requireNoStart(t)
+	fixture.agents.requireNoStart(t, 2)
 
 	fixture.retry()
 
@@ -408,7 +415,7 @@ func TestARaisedLimitActsOnceTheSplitRunsAreRecovered(t *testing.T) {
 	fixture.refusing.Break.Store(false)
 	fixture.retry()
 	fixture.awaitResyncs(t, 3) // the start's, the failed one, the retry's
-	fixture.agents.requireNoStart(t)
+	fixture.agents.requireNoStart(t, 1)
 
 	fixture.changeLimit(t, 2)
 
@@ -424,7 +431,7 @@ func TestALoweredLimitHoldsThoughTheRecoveryFailed(t *testing.T) {
 		atArm: func(agents scheduledAgents, started []uuid.UUID) { agents.scheduler.Done(started[0]) },
 	})
 
-	fixture.agents.requireNoStart(t)
+	fixture.agents.requireNoStart(t, 1)
 	fixture.agents.scheduler.Done(started[1])
 
 	fixture.agents.started(t)
@@ -438,7 +445,7 @@ func TestARaisedLimitWaitsThoughOnlyTheReadOfTheLimitsFailed(t *testing.T) {
 
 	fixture.changeLimit(t, 2)
 	fixture.application.Events.AwaitFields(t, map[string]string{"name": "run.limits", "outcome": "success"})
-	fixture.agents.requireNoStart(t)
+	fixture.agents.requireNoStart(t, 1)
 	fixture.retry()
 
 	fixture.agents.started(t)

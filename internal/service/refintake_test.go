@@ -129,7 +129,7 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 	select {
 	case <-trees.walking:
 		t.Fatalf("more than %d counts at once", service.CountsAtOnce)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(noEventWait): //nolint:forbidigo // no event says that a count waits for a free one
 	}
 	require.Eventually(t, func() bool { return application.Pool.Stat().AcquiredConns() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"the held counts and those waiting for a free count hold no connection")

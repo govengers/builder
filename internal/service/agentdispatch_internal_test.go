@@ -234,7 +234,7 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 	select {
 	case summary := <-ended:
 		require.Equal(t, model.SummaryAgentRevoked, summary)
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the kept revocation ended nothing")
 	}
 }

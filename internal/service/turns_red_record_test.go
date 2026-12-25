@@ -83,7 +83,7 @@ func TestAReadRunsRedEndKeepsAgeing(t *testing.T) {
 	_, red, waiting := redSplit(t, application)
 	ended, err := application.Runs.ByID(t.Context(), red)
 	require.NoError(t, err)
-	time.Sleep(time.Second)
+	time.Sleep(time.Second) //nolint:forbidigo // the record's times have to differ
 
 	part, err := application.Runs.ByID(t.Context(), waiting)
 

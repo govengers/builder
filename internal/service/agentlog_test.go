@@ -49,6 +49,10 @@ func TestTheLogIsCopiedAtItsEndAndAGapIsAskedFor(t *testing.T) {
 	require.Equal(t, int64(len("hello world")), welcome.Assignments[0].LogBytes)
 }
 
+// noEventWait is how long a test looks at the server not doing something that no event tells of:
+// real time, long for a goroutine a loaded host delays.
+const noEventWait = 3 * time.Second
+
 // A verdict is written only once the copy has the log it reports, and the log completes with the
 // agent's logEnd: its followers get their end (B89).
 func TestAVerdictWaitsForItsLogAndTheLogEndsWithLogEnd(t *testing.T) {
@@ -67,7 +71,7 @@ func TestAVerdictWaitsForItsLogAndTheLogEndsWithLogEnd(t *testing.T) {
 	var resend protocol.Resend
 	agent.Read(protocol.TypeResend, &resend)
 	require.Equal(t, int64(0), resend.Offset)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing is written without the log is what the test shows
+	time.Sleep(noEventWait) //nolint:forbidigo // no event says that a verdict waits for its log
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("done")})
@@ -159,7 +163,7 @@ func TestAHeldOutcomeWaitsForItsLog(t *testing.T) {
 	var resend protocol.Resend
 	again.Read(protocol.TypeResend, &resend)
 	require.Equal(t, int64(3), resend.Offset)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing is written without the log is what the test shows
+	time.Sleep(noEventWait) //nolint:forbidigo // no event says that a verdict waits for its log
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")})
@@ -252,7 +256,7 @@ func TestTheServersStopReadsAnAgentsFramesUntilItAnswersTheClose(t *testing.T) {
 	select {
 	case err := <-closed:
 		t.Fatalf("the stop ended before the agent answered its close: %v", err)
-	case <-time.After(200 * time.Millisecond): //nolint:forbidigo // the stop still waits is what the test shows
+	case <-time.After(noEventWait): //nolint:forbidigo // no event says that a stop still waits
 	}
 	agent.AnswerClose()
 	require.NoError(t, <-closed)

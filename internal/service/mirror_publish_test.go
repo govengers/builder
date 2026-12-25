@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -390,19 +391,19 @@ func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
 
-	time.Sleep(50 * time.Millisecond) // the publication waits for its hold
+	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room for the publication to reach its wait; a later one passes too
 	free := make(chan struct{})
 	go func() { mustLock(locks, publication.Project)(); close(free) }()
 	select {
 	case <-free:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the publication holds the project's lock while it waits for its hold")
 	}
 
 	unlock := mustLock(locks, publication.Project)
 	close(store.holdUntil)
 	testapplication.Receive(t, store.importing, testapplication.AwaitDeadline, "store.importing")
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room for the publication to reach its wait; a later one passes too
 	require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
 	unlock()
 	require.NoError(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"))
@@ -421,7 +422,7 @@ func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *
 		done <- err
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room for the publication to reach its wait; a later one passes too
 	cancel()
 	unlock()
 
@@ -467,20 +468,22 @@ func TestAnUnchangedStepTakesNoHold(t *testing.T) {
 }
 
 func TestProjectLocksSerialiseAProjectOnly(t *testing.T) {
-	locks := service.NewProjectLocks()
-	project, other := uuid.New(), uuid.New()
-	unlock := mustLock(locks, project)
-	mustLock(locks, other)() // another project's lock is free
+	synctest.Test(t, func(t *testing.T) {
+		locks := service.NewProjectLocks()
+		project, other := uuid.New(), uuid.New()
+		unlock := mustLock(locks, project)
+		mustLock(locks, other)() // another project's lock is free
 
-	taken := make(chan struct{})
-	go func() { mustLock(locks, project)(); close(taken) }()
-	select {
-	case <-taken:
-		t.Fatal("the project's lock was taken twice")
-	case <-time.After(50 * time.Millisecond):
-	}
-	unlock()
-	testapplication.Receive(t, taken, testapplication.AwaitDeadline, "taken")
+		taken := make(chan struct{})
+		go func() { mustLock(locks, project)(); close(taken) }()
+		select {
+		case <-taken:
+			t.Fatal("the project's lock was taken twice")
+		case <-time.After(time.Hour): // the bubble's: it passes once the second taker waits
+		}
+		unlock()
+		testapplication.Receive(t, taken, testapplication.AwaitDeadline, "taken")
+	})
 }
 
 func TestAFailedFirstTransactionKeepsTheWithdrawal(t *testing.T) {

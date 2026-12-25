@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -78,43 +79,45 @@ func TestAnImageCacheInUseIsNeverRemoved(t *testing.T) {
 // (B70).
 func TestARunThatStartsDuringItsCachesRemovalGetsFreshOnes(t *testing.T) {
 	t.Parallel()
-	caches := newImageCaches(t)
-	type ensured struct {
-		caches []model.Cache
-		err    error
-	}
-	started := make(chan ensured, 1)
-	report := caches.sweep(t, func(path string) {
-		if strings.HasSuffix(path, filepath.Base(caches.old)) {
-			go func() {
-				made, err := caches.executions.ensureCaches(context.WithoutCancel(t.Context()), caches.run, caches.oldDigest)
-				started <- ensured{made, err}
-			}()
-			select {
-			case early := <-started:
-				t.Error("the run took the caches while the pass removed them")
-				started <- early // the test's end still reads it
-			case <-time.After(200 * time.Millisecond):
-			}
+	synctest.Test(t, func(t *testing.T) {
+		caches := newImageCaches(t)
+		type ensured struct {
+			caches []model.Cache
+			err    error
 		}
-	})
-	require.Len(t, report.cacheRemovals, 1, "the pass removed what it had claimed")
-	var run ensured
-	select {
-	case run = <-started:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the run never got its caches after the removal")
-	}
-	require.NoError(t, run.err)
-	for _, cache := range run.caches {
-		require.DirExists(t, cache.Path, "the mount source of %s exists", cache.Name)
-	}
-	require.NoFileExists(t, filepath.Join(caches.old, "go-build", "entry"), "fresh caches")
+		started := make(chan ensured, 1)
+		report := caches.sweep(t, func(path string) {
+			if strings.HasSuffix(path, filepath.Base(caches.old)) {
+				go func() {
+					made, err := caches.executions.ensureCaches(context.WithoutCancel(t.Context()), caches.run, caches.oldDigest)
+					started <- ensured{made, err}
+				}()
+				select {
+				case early := <-started:
+					t.Error("the run took the caches while the pass removed them")
+					started <- early // the test's end still reads it
+				case <-time.After(time.Hour): // the bubble's: it passes once the run waits
+				}
+			}
+		})
+		require.Len(t, report.cacheRemovals, 1, "the pass removed what it had claimed")
+		var run ensured
+		select {
+		case run = <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the run never got its caches after the removal")
+		}
+		require.NoError(t, run.err)
+		for _, cache := range run.caches {
+			require.DirExists(t, cache.Path, "the mount source of %s exists", cache.Name)
+		}
+		require.NoFileExists(t, filepath.Join(caches.old, "go-build", "entry"), "fresh caches")
 
-	old := time.Now().Add(-10 * 24 * time.Hour)
-	require.NoError(t, os.Chtimes(caches.old, old, old))
-	caches.sweep(t, nil)
-	require.DirExists(t, caches.old, "in use by the run")
+		old := time.Now().Add(-10 * 24 * time.Hour)
+		require.NoError(t, os.Chtimes(caches.old, old, old))
+		caches.sweep(t, nil)
+		require.DirExists(t, caches.old, "in use by the run")
+	})
 }
 
 // The pass looks at a cache again before it claims it: one used since its decision stays.

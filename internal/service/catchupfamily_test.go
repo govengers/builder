@@ -238,7 +238,7 @@ func (r *countedListings) RunCommits(ctx context.Context, project uuid.UUID) (ma
 	defer r.live.Add(-1)
 	for seen := r.peak.Load(); live > seen && !r.peak.CompareAndSwap(seen, live); seen = r.peak.Load() {
 	}
-	time.Sleep(100 * time.Millisecond) // long enough for the others to meet it
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room for the others to meet it; a later one passes too
 	return r.Repositories.RunCommits(ctx, project)
 }
 

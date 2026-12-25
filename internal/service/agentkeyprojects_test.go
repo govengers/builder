@@ -246,7 +246,7 @@ func TestAnExcludedOutcomeIsNotRecordedWhileARejoinClosesTheConnection(t *testin
 	go func() { // until the rejoin closed the socket
 		defer close(said)
 		for held.agent.Connection.WriteMessage(websocket.TextMessage, frame) == nil {
-			time.Sleep(100 * time.Microsecond)
+			time.Sleep(100 * time.Microsecond) //nolint:forbidigo // the pace of a loop
 		}
 	}()
 

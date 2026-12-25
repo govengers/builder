@@ -323,7 +323,7 @@ func TestAMergeWaitsForTheRestOfAPartsLog(t *testing.T) {
 	select {
 	case err := <-merged:
 		t.Fatalf("merged without the rest: %v", err)
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(noEventWait): //nolint:forbidigo // no event says that a merge still waits
 	}
 	_, err = rest.Append(4, []byte("two\n"))
 	require.NoError(t, err)
