@@ -41,7 +41,7 @@ const (
 	killedLost = 5 * time.Second
 	frozenLost = 20 * time.Second
 	cutPause   = 21 * time.Second
-	// frozenFor is when the frozen leader runs again, whatever happened meanwhile.
+	// frozenFor is when the frozen leader runs again at the latest; a full run wakes it only then.
 	frozenFor = 60 * time.Second
 )
 
@@ -103,14 +103,19 @@ func TestTakeoverOfALeaderThatStandsStill(t *testing.T) {
 
 	fault := time.Now()
 	freeze(t, installed.leader)
-	// whatever the takeover does, the frozen leader runs again frozenFor after the fault
+	// whatever the takeover does, the frozen leader runs again frozenFor after the fault at the latest
 	thaw := time.AfterFunc(frozenFor, func() { _ = installed.leader.process.Process.Signal(syscall.SIGCONT) })
 	t.Cleanup(func() { thaw.Stop() })
 	before := filesOf(t, installed.leader.data)
 	done.requireHeld(t, before)
 	underWay.release(t, epoch+1, fault)
 	raised, led := installed.requireTakeover(t, fault, frozenTakeover, epoch)
-	time.Sleep(time.Until(fault.Add(frozenFor)))
+	// The leader wakes once the takeover is done. A full run (FULL=true, the nightly one) wakes it
+	// long after instead: what it still believes must be refused then as well.
+	if os.Getenv("FULL") == "true" {
+		time.Sleep(time.Until(fault.Add(frozenFor)))
+	}
+	require.NoError(t, installed.leader.process.Process.Signal(syscall.SIGCONT))
 	requireDeposed(t, installed.leader)
 	copies := requireUnchanged(t, before, installed.leader.data, installed.raisedAt(t), run, waiting.running)
 	copied := copies[0]

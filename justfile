@@ -271,7 +271,7 @@ _e2e-suite flags="" report="e2e":
 # their own, which test-e2e leaves out (test/recipes holds the division)
 takeover_cases := "^TestTakeover"
 # The cases spend their time waiting, so all run at once: the default, one per processor, queues them behind each other
-takeover_parallel := "16"
+takeover_parallel := "32"
 
 test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases + " -parallel " + takeover_parallel) "takeover")
 
