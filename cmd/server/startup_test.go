@@ -72,6 +72,27 @@ func TestASessionLostUnderTheStartsMaintenanceStillPausesTheLeader(t *testing.T)
 	require.NoError(t, start.held.Rollback(t.Context()))
 }
 
+// A commit that began late in its bound keeps its own time: a slow database is waited for, and
+// the leader is not taken for one whose write may or may not have landed. Not parallel: it sets
+// the environment.
+func TestACommitOfTheStartThatOutlastsItsBoundIsNotCut(t *testing.T) {
+	start := startOnAHeldTable(t, "govengers_jobs", "ACCESS SHARE")
+	_, err := start.held.Exec(t.Context(), `CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(2); RETURN NULL; END';
+		CREATE CONSTRAINT TRIGGER linger AFTER INSERT ON govengers_jobs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()`)
+	require.NoError(t, err)
+	require.NoError(t, start.held.Commit(t.Context()))
+	start.front.startupBound = time.Second
+	start.serve(t)
+
+	start.leads(t)
+
+	require.Empty(t, start.events.Matching("name", "leadership.lost"))
+	requests := start.events.Matching("name", "startup.housekeeping")
+	require.Len(t, requests, 1)
+	require.Equal(t, "success", requests[0]["outcome"])
+	require.GreaterOrEqual(t, requests[0]["duration"], 2*time.Second, "the commit outlasted the bound")
+}
+
 // heldStart is a server, not yet serving, on a migrated database of its own, one table of which
 // another session's transaction holds.
 type heldStart struct {

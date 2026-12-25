@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 )
@@ -299,7 +300,11 @@ type boundsSeen struct {
 
 func (b *boundsSeen) note(step string, ctx context.Context) { //nolint:revive // the step names what the context is of
 	left := time.Duration(-1)
-	if ends, bounded := ctx.Deadline(); bounded {
+	ends, bounded := database.BoundOf(ctx) // the catch-up's steps, which carry no deadline
+	if !bounded {
+		ends, bounded = ctx.Deadline() // the intake's
+	}
+	if bounded {
 		left = time.Until(ends)
 	}
 	b.mutex.Lock()

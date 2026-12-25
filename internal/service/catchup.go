@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 )
@@ -101,7 +102,8 @@ type CatchUpOptions struct {
 	// PassBound bounds one pass over one project, ReplayBound one replay, ProofBound another proof
 	// and SourceBound one source; 2 minutes, 1 minute, 30 s and 30 s when zero.
 	PassBound, ReplayBound, ProofBound, SourceBound time.Duration
-	// WithTimeout gives a step's context its bound, context.WithTimeout when nil.
+	// WithTimeout gives a step's context its bound, database.BoundContext when nil: steps commit, and
+	// a commit keeps its time.
 	WithTimeout func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	// Now is the clock of the bound after which a run without proof is lost, time.Now when nil.
 	Now func() time.Time
@@ -161,7 +163,7 @@ func NewCatchUp(options *CatchUpOptions) (*CatchUp, error) {
 		now = time.Now
 	}
 	if within == nil {
-		within = context.WithTimeout
+		within = database.BoundContext
 	}
 	if admit == nil {
 		admit = func(uuid.UUID) (func(), bool) { return func() {}, true }

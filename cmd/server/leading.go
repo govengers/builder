@@ -435,7 +435,8 @@ const startupBound = 30 * time.Second
 // withinBound runs call with a bound of its own, startupBound for 0, and says whether the bound cut
 // it: such a call is no failure of the start, and runs again.
 func withinBound(ctx context.Context, bound time.Duration, call func(ctx context.Context) error) (cut bool, err error) {
-	bounded, stop := context.WithTimeout(ctx, cmp.Or(bound, startupBound))
+	// no deadline: a commit that began late in the bound keeps its time
+	bounded, stop := database.BoundContext(ctx, cmp.Or(bound, startupBound))
 	defer stop()
 	err = call(bounded)
 	return err != nil && ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded), err
