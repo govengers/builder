@@ -59,7 +59,7 @@ type PartsServiceOptions struct {
 	// Mender claims a part's short log before it goes into the split run's (design B163); nil
 	// without standbys.
 	Mender *LogMender
-	// WithTimeout is context.WithTimeout but in a test.
+	// WithTimeout is database.BoundContext but in a test.
 	WithTimeout boundedBy
 }
 
