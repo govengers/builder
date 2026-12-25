@@ -34,6 +34,13 @@ var callers = map[string]string{
 	"(*socket).spawn.":       "answers what a socket asks for",
 }
 
+// detachers are the functions that cut a caller's context loose from its request
+// (context.WithoutCancel), named by a part of their name, each with what ends the wait instead. A
+// caller's detached context passes with one of them on the stack only.
+var detachers = map[string]string{
+	"github.com/govengers/livewire.(*Engine).": "livewire runs a call to its end once begun: nothing but the database ends it",
+}
+
 // agentSocket begins the functions of the agents' socket, which no caller's end cuts.
 const agentSocket = "github.com/govengers/builder/internal/controller.(*AgentSocketController)."
 
@@ -86,6 +93,13 @@ func named(ctx context.Context) string {
 	return fmt.Sprintf("%T", ctx)
 }
 
+// detached says whether ctx was cut loose from the end of the context it was made of: the name of
+// a context lists what it was made by.
+func detached(ctx context.Context) bool {
+	name := named(ctx)
+	return strings.LastIndex(name, ".WithoutCancel") > strings.LastIndex(name, "boundContext")
+}
+
 // bounded says whether ctx ends by itself: by a deadline, or by database.BoundContext with no
 // context.WithoutCancel after it, which hides the end and keeps the values, the bound among them.
 func bounded(ctx context.Context) bool {
@@ -93,8 +107,7 @@ func bounded(ctx context.Context) bool {
 		return true
 	}
 	_, within := database.BoundOf(ctx)
-	name := named(ctx)
-	return within && strings.LastIndex(name, ".WithoutCancel") < strings.LastIndex(name, "boundContext")
+	return within && !detached(ctx)
 }
 
 // goroutine is what the watch reads off the stack of a statement's goroutine.
@@ -103,6 +116,7 @@ type goroutine struct {
 	ours   []string // the server's own frames, innermost first
 	test   bool     // a test's own goroutine, or one in a test's wait
 	agents bool     // the agents' socket is on it
+	cutBy  string   // the entry of detachers on it, "" without one
 }
 
 func readGoroutine() goroutine {
@@ -116,6 +130,11 @@ func readGoroutine() goroutine {
 		function := frame.Function
 		read.test = read.test || strings.Contains(function, "/internal/testapplication.") && strings.Contains(function, ".Await")
 		read.agents = read.agents || strings.HasPrefix(function, agentSocket)
+		for detacher := range detachers {
+			if strings.Contains(function, detacher) {
+				read.cutBy = detacher
+			}
+		}
 		if rest, mine := strings.CutPrefix(function, "github.com/govengers/builder/"); mine && !strings.HasPrefix(rest, "internal/testapplication.") {
 			read.ours = append(read.ours, fmt.Sprintf("%s:%d", rest, frame.Line))
 		}
@@ -139,10 +158,14 @@ func (w *boundWatch) check(ctx context.Context, statement string) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	// every context made of a request's carries the server's value
-	if !sender.agents && strings.Contains(named(ctx), "net/http context value http-server") {
+	cut := detached(ctx)
+	if !sender.agents && (!cut || sender.cutBy != "") && strings.Contains(named(ctx), "net/http context value http-server") {
 		for caller := range callers {
 			if strings.Contains(sender.root, caller) {
 				w.used[caller] = true
+				if cut {
+					w.used[sender.cutBy] = true
+				}
 				return
 			}
 		}
@@ -164,9 +187,14 @@ func (a *Application) UnusedExemptions() []string {
 	a.bounds.mutex.Lock()
 	defer a.bounds.mutex.Unlock()
 	var unused []string
-	for _, caller := range slices.Sorted(maps.Keys(callers)) {
-		if !a.bounds.used[caller] {
-			unused = append(unused, caller)
+	for _, entry := range slices.Sorted(maps.Keys(callers)) {
+		if !a.bounds.used[entry] {
+			unused = append(unused, entry)
+		}
+	}
+	for _, entry := range slices.Sorted(maps.Keys(detachers)) {
+		if !a.bounds.used[entry] {
+			unused = append(unused, entry)
 		}
 	}
 	return unused
