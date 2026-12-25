@@ -587,6 +587,22 @@ func TestARunsRequestGivesUpWithItsPatience(t *testing.T) {
 	require.ErrorContains(t, err, "a run may have been made", "no interrupt: the run may wait or go on unseen all the same")
 }
 
+// A patience that runs out while an attempt is still open ends in that attempt's own error: what
+// the server answered before stays in it.
+func TestARunsRequestThatGivesUpOnAnOpenAttemptKeepsTheLastAnswer(t *testing.T) {
+	t.Parallel()
+	unavailable := http.StatusServiceUnavailable
+	apiClient, _ := requestServerFor(t, time.Second, unavailable, unavailable, unavailable, neverAnswered)
+
+	_, err := apiClient.RequestRun(t.Context(), checkRequest())
+
+	require.ErrorContains(t, err, "no progress from the server for 1s")
+	require.ErrorContains(t, err, "got no answer")
+	var refusal *client.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, unavailable, refusal.Status)
+}
+
 // Without options the patience is 5 minutes, as a follow's: a server away for 4 is ridden out,
 // and the repeat asks under the same request id.
 func TestARunsRequestOutlastsFourMinutesByDefault(t *testing.T) {

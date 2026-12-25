@@ -54,6 +54,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 	ending := &ending{ride: r}
 	defer ending.watch(ctx, attempts)()
 	told := false
+	var answered *client.Error // the last refusal the row went on after
 	for {
 		started := time.Now()
 		current, spent, err := ending.once(attempts, budget, attempt)
@@ -69,6 +70,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 		if !again || attempts.Err() != nil {
 			return open, err
 		}
+		errors.As(err, &answered) // leaves the earlier one where err is none
 		waits := ctx
 		if open {
 			waits = attempts
@@ -79,7 +81,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 		}
 		failure := patience.Failure{Since: started, Unanswered: unanswered, Cause: err, Cut: spent, RetryAfter: current.asked}
 		if err = pauseAfter(waits, budget, failure); err != nil {
-			return open, err
+			return open, keepingAnswer(err, answered)
 		}
 	}
 }
@@ -270,6 +272,17 @@ func pauseAfter(ctx context.Context, budget *patience.Budget, failure patience.F
 		return fmt.Errorf("%w: %w", err, failure.Cause)
 	}
 	return nil
+}
+
+// keepingAnswer adds the server's last answer to the error of a row that ends on an attempt
+// without one, such as one still open when the patience ran out: what the server said all along
+// stays said.
+func keepingAnswer(err error, answered *client.Error) error {
+	var newest *client.Error
+	if answered == nil || errors.As(err, &newest) {
+		return err
+	}
+	return fmt.Errorf("%w; the server's last answer: %w", err, answered)
 }
 
 // lookUp runs read until it succeeds, fails for good, or the budget is spent.
