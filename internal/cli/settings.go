@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/govengers/builder/internal/netfail"
 )
 
 // The environment variables the CLI reads.
@@ -28,6 +30,8 @@ type settings struct {
 	ServerURL string
 	APIKey    string
 	Project   string
+	// trust is the command's (netfail.Trust), made as it connects.
+	trust *netfail.Trust
 }
 
 // fileSettings is the content of a configuration file.
