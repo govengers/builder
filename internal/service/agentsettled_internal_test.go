@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,28 +59,30 @@ func TestASettledReadBeforeAPauseIsNotSent(t *testing.T) {
 	for name, settle := range settleCallers {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			frames := make(sentFrames, 4)
-			dispatch, agent, _ := servingDispatch(t, frames)
-			dispatch.hub.standbys = true
-			writer := slowCacheWriter{&atomic.Bool{}, make(chan struct{}), make(chan struct{})}
-			dispatch.cacheWriters = writer
-			run := model.Run{ID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Agent: agent.key, Fence: 1}, State: model.RunStateFinished, Verdict: model.VerdictGreen, RequestedBy: uuid.New()}
-			dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { read := run; return &read, nil }
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				settle(t.Context(), dispatch, agent, run)
-			}()
-			<-writer.waiting
-			dispatch.Pause(true)
-			dispatch.Pause(false)
-			close(writer.release)
-			<-done
-			select {
-			case frame := <-frames:
-				t.Fatalf("read before the pause, sent %+v", frame)
-			case <-time.After(500 * time.Millisecond): //nolint:forbidigo // that nothing is sent has no event
-			}
+			synctest.Test(t, func(t *testing.T) {
+				frames := make(sentFrames, 4)
+				dispatch, agent, _ := servingDispatch(t, frames)
+				dispatch.hub.standbys = true
+				writer := slowCacheWriter{&atomic.Bool{}, make(chan struct{}), make(chan struct{})}
+				dispatch.cacheWriters = writer
+				run := model.Run{ID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Agent: agent.key, Fence: 1}, State: model.RunStateFinished, Verdict: model.VerdictGreen, RequestedBy: uuid.New()}
+				dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { read := run; return &read, nil }
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					settle(t.Context(), dispatch, agent, run)
+				}()
+				<-writer.waiting
+				dispatch.Pause(true)
+				dispatch.Pause(false)
+				close(writer.release)
+				<-done
+				select {
+				case frame := <-frames:
+					t.Fatalf("read before the pause, sent %+v", frame)
+				case <-time.After(time.Hour): // the bubble's: a send still to come has happened by then
+				}
+			})
 		})
 	}
 }

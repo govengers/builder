@@ -306,8 +306,8 @@ func TestAStaleGraceCallbackActsOnNothing(t *testing.T) {
 	first.work()
 	require.NoError(t, again.Connection.Close())
 	second := awaitTimer(t, armed, isGrace)
-	first.work()                       // again, after a newer grace was armed
-	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	first.work()            // again, after a newer grace was armed
+	time.Sleep(noEventWait) //nolint:forbidigo // no event says that a stale callback did nothing
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	second.work()
@@ -537,7 +537,7 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	back.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	back.Capacity(2, 2, 0)
 	queued := requestRef(t, application, assign.Commit)
-	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // nothing is assigned or recorded is what the test shows
+	requireStillWaiting(t, application, back, queued) // the report and the walk are through: none is assigned
 	require.Equal(t, model.RunStateQueued, awaitRun(t, application, queued, func(model.Run) bool { return true }).State, "no assignment while pending")
 	require.NoError(t, locking.Rollback(t.Context()))
 	endedWith(t, application, assign.Assignment, model.SummaryLostAgent) // not the refused green
@@ -600,7 +600,7 @@ func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
 	second.Read(protocol.TypeAssign, &next) // an ordinary session after the reconciliation
 	require.Equal(t, later, next.Assignment)
 	forget(second)          // forgotten again, the same session
-	time.Sleep(time.Second) //nolint:forbidigo // a superseded reconciliation, if any, would clear now
+	time.Sleep(noEventWait) //nolint:forbidigo // no event says that a superseded reconciliation cleared nothing
 
 	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, third.Hello(hello).Assignments)

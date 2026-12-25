@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -169,13 +170,16 @@ func (h *originHarness) awaitStart(t *testing.T) uuid.UUID {
 	}
 }
 
-// requireNoStart requires that no fetch starts within a moment.
-func (h *originHarness) requireNoStart(t *testing.T, within time.Duration) {
+// requireNoStart requires that no fetch starts. It is asked in a synctest bubble, outside which
+// synctest.Wait panics: the bubble's time passes only once every goroutine of the test waits, so a
+// loaded host delays no start past it.
+func (h *originHarness) requireNoStart(t *testing.T) {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case id := <-h.projects.started:
 		t.Fatalf("a fetch of %s started", id)
-	case <-time.After(within):
+	case <-time.After(time.Second): //nolint:forbidigo // the bubble's time: synctest.Wait above panics outside one
 	}
 }
 
@@ -190,21 +194,23 @@ func TestALeadingPeriodCleansTheStagingAndFetchesEveryMirroredProject(t *testing
 }
 
 func TestAProjectHasOneFetchAtATimeAndOnePendingFlag(t *testing.T) {
-	harness := newOriginHarness(t, time.Millisecond, 4)
-	project := uuid.New()
-	waitForLeading(t, harness)
+	synctest.Test(t, func(t *testing.T) {
+		harness := newOriginHarness(t, time.Millisecond, 4)
+		project := uuid.New()
+		waitForLeading(t, harness)
 
-	harness.service.Request(project)
-	require.Equal(t, project, harness.awaitStart(t))
-	for range 3 {
 		harness.service.Request(project)
-	}
-	harness.requireNoStart(t, 100*time.Millisecond)
-	harness.projects.release(project) <- struct{}{}
+		require.Equal(t, project, harness.awaitStart(t))
+		for range 3 {
+			harness.service.Request(project)
+		}
+		harness.requireNoStart(t)
+		harness.projects.release(project) <- struct{}{}
 
-	require.Equal(t, project, harness.awaitStart(t), "the requests during the fetch made one more")
-	harness.projects.release(project) <- struct{}{}
-	harness.requireNoStart(t, 200*time.Millisecond)
+		require.Equal(t, project, harness.awaitStart(t), "the requests during the fetch made one more")
+		harness.projects.release(project) <- struct{}{}
+		harness.requireNoStart(t)
+	})
 }
 
 func TestTwoStartsOfAProjectAreAnIntervalApart(t *testing.T) {
@@ -229,7 +235,7 @@ func TestTheGlobalBoundStartsPendingProjectsInTheOrderTheyAsked(t *testing.T) {
 	projects := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
 	for _, project := range projects {
 		harness.service.Request(project)
-		time.Sleep(5 * time.Millisecond) // distinct times of asking
+		time.Sleep(5 * time.Millisecond) //nolint:forbidigo // distinct times of asking
 	}
 
 	for _, project := range projects {
@@ -239,20 +245,22 @@ func TestTheGlobalBoundStartsPendingProjectsInTheOrderTheyAsked(t *testing.T) {
 }
 
 func TestAFetchShortOfRoomOnlyThroughRunningOnesWaitsForTheirEnd(t *testing.T) {
-	harness := newOriginHarness(t, time.Millisecond, 4)
-	waitForLeading(t, harness)
-	harness.free.Store(model.NewFetchLimits(1).ScratchBytes + 1) // room for one fetch
-	first, second := uuid.New(), uuid.New()
-	harness.service.Request(first)
-	require.Equal(t, first, harness.awaitStart(t))
+	synctest.Test(t, func(t *testing.T) {
+		harness := newOriginHarness(t, time.Millisecond, 4)
+		waitForLeading(t, harness)
+		harness.free.Store(model.NewFetchLimits(1).ScratchBytes + 1) // room for one fetch
+		first, second := uuid.New(), uuid.New()
+		harness.service.Request(first)
+		require.Equal(t, first, harness.awaitStart(t))
 
-	harness.service.Request(second)
-	harness.requireNoStart(t, 100*time.Millisecond)
-	require.Empty(t, harness.events.Matching("fetch.outcome", "no_room"), "a reservation is no failure")
-	harness.projects.release(first) <- struct{}{}
+		harness.service.Request(second)
+		harness.requireNoStart(t)
+		require.Empty(t, harness.events.Matching("fetch.outcome", "no_room"), "a reservation is no failure")
+		harness.projects.release(first) <- struct{}{}
 
-	require.Equal(t, second, harness.awaitStart(t))
-	harness.projects.release(second) <- struct{}{}
+		require.Equal(t, second, harness.awaitStart(t))
+		harness.projects.release(second) <- struct{}{}
+	})
 }
 
 func TestAFetchShortOfRoomWithNoneRunningFailsAndIsRetried(t *testing.T) {
@@ -271,42 +279,46 @@ func TestAFetchShortOfRoomWithNoneRunningFailsAndIsRetried(t *testing.T) {
 }
 
 func TestAPauseEndsTheRunningFetch(t *testing.T) {
-	harness := newOriginHarness(t, time.Millisecond, 4)
-	waitForLeading(t, harness)
-	project := uuid.New()
-	harness.service.Request(project)
-	harness.awaitStart(t)
+	synctest.Test(t, func(t *testing.T) {
+		harness := newOriginHarness(t, time.Millisecond, 4)
+		waitForLeading(t, harness)
+		project := uuid.New()
+		harness.service.Request(project)
+		harness.awaitStart(t)
 
-	harness.leadership.mutex.Lock()
-	harness.leadership.pause()
-	harness.leadership.mutex.Unlock()
+		harness.leadership.mutex.Lock()
+		harness.leadership.pause()
+		harness.leadership.mutex.Unlock()
 
-	harness.events.Await(t, "project.id", project.String())
-	harness.service.Request(project)
-	harness.requireNoStart(t, 100*time.Millisecond)
+		harness.events.Await(t, "project.id", project.String())
+		harness.service.Request(project)
+		harness.requireNoStart(t)
+	})
 }
 
 // A pause cancels the leading period before the period's own goroutine ends it. Held in that
 // window, the service takes no request, and the running fetch's end starts no pending one.
 func TestAPausedPeriodStartsNoFetchBeforeItEnded(t *testing.T) {
-	held := &heldCleaning{cleaningRepositories: &cleaningRepositories{}, release: make(chan struct{})}
-	harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Repositories = held })
-	t.Cleanup(func() { close(held.release) }) // before the harness's cleanup, which waits for Run
-	require.Eventually(t, func() bool { return held.cleaned.Load() > 0 }, 10*time.Second, time.Millisecond)
-	running, pending := uuid.New(), uuid.New()
-	harness.service.Request(running)
-	require.Equal(t, running, harness.awaitStart(t))
-	harness.service.Request(pending) // the one slot is taken
+	synctest.Test(t, func(t *testing.T) {
+		held := &heldCleaning{cleaningRepositories: &cleaningRepositories{}, release: make(chan struct{})}
+		harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Repositories = held })
+		t.Cleanup(func() { close(held.release) }) // before the harness's cleanup, which waits for Run
+		require.Eventually(t, func() bool { return held.cleaned.Load() > 0 }, 10*time.Second, time.Millisecond)
+		running, pending := uuid.New(), uuid.New()
+		harness.service.Request(running)
+		require.Equal(t, running, harness.awaitStart(t))
+		harness.service.Request(pending) // the one slot is taken
 
-	harness.leadership.mutex.Lock()
-	harness.leadership.pause()
-	harness.leadership.mutex.Unlock()
-	late := uuid.New()
-	harness.service.Request(late)
+		harness.leadership.mutex.Lock()
+		harness.leadership.pause()
+		harness.leadership.mutex.Unlock()
+		late := uuid.New()
+		harness.service.Request(late)
 
-	require.False(t, harness.service.HoldsFetchState(late), "a request after the pause is dropped")
-	harness.events.Await(t, "project.id", running.String())
-	harness.requireNoStart(t, 100*time.Millisecond)
+		require.False(t, harness.service.HoldsFetchState(late), "a request after the pause is dropped")
+		harness.events.Await(t, "project.id", running.String())
+		harness.requireNoStart(t)
+	})
 }
 
 // heldCleaning holds the period's goroutine at its cleaning of the staging until the test releases it.
@@ -326,20 +338,22 @@ func (r *heldCleaning) CleanStaging() error {
 func TestAPauseDuringAReservationStartsAndRecordsNothing(t *testing.T) {
 	for name, refusal := range map[string]error{"reserved": nil, "no room": model.ErrNoRoom} {
 		t.Run(name, func(t *testing.T) {
-			room := &pausingRoom{refusal: refusal}
-			harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Room = room })
-			waitForLeading(t, harness)
-			room.pause = func() {
-				harness.leadership.mutex.Lock()
-				defer harness.leadership.mutex.Unlock()
-				harness.leadership.pause()
-			}
+			synctest.Test(t, func(t *testing.T) {
+				room := &pausingRoom{refusal: refusal}
+				harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Room = room })
+				waitForLeading(t, harness)
+				room.pause = func() {
+					harness.leadership.mutex.Lock()
+					defer harness.leadership.mutex.Unlock()
+					harness.leadership.pause()
+				}
 
-			harness.service.Request(uuid.New()) // reserves before it returns
+				harness.service.Request(uuid.New()) // reserves before it returns
 
-			require.Empty(t, harness.events.Matching("fetch.outcome", "no_room"))
-			require.Equal(t, refusal == nil, room.released.Load())
-			harness.requireNoStart(t, 100*time.Millisecond)
+				require.Empty(t, harness.events.Matching("fetch.outcome", "no_room"))
+				require.Equal(t, refusal == nil, room.released.Load())
+				harness.requireNoStart(t)
+			})
 		})
 	}
 }
@@ -481,27 +495,30 @@ func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *proj
 }
 
 func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
-	existing, created := uuid.New(), uuid.New()
-	projects := &generationsProjects{generations: map[uuid.UUID]int64{existing: 3}}
-	feed := &projectsFeed{changes: make(chan livewire.Change)}
-	_, requested := newFollowingOrigins(t, projects, feed)
+	synctest.Test(t, func(t *testing.T) {
+		existing, created := uuid.New(), uuid.New()
+		projects := &generationsProjects{generations: map[uuid.UUID]int64{existing: 3}}
+		feed := &projectsFeed{changes: make(chan livewire.Change)}
+		_, requested := newFollowingOrigins(t, projects, feed)
 
-	require.Equal(t, existing, awaitFetch(t, requested), "the first resync fetches every mirrored project")
+		require.Equal(t, existing, awaitFetch(t, requested), "the first resync fetches every mirrored project")
 
-	projects.set(created, 0)
-	feed.changes <- livewire.Change{Table: "projects", ID: created.String()}
-	require.Equal(t, created, awaitFetch(t, requested))
+		projects.set(created, 0)
+		feed.changes <- livewire.Change{Table: "projects", ID: created.String()}
+		require.Equal(t, created, awaitFetch(t, requested))
 
-	feed.changes <- livewire.Change{Table: "projects", ID: existing.String()}
-	feed.changes <- livewire.Change{Table: "recipes", ID: existing.String()}
-	projects.set(existing, 4)
-	feed.changes <- livewire.Change{Table: "projects", ID: existing.String()}
-	require.Equal(t, existing, awaitFetch(t, requested), "only the moved generation fetches again")
-	select {
-	case project := <-requested:
-		t.Fatalf("an unchanged generation fetched %s", project)
-	case <-time.After(100 * time.Millisecond):
-	}
+		feed.changes <- livewire.Change{Table: "projects", ID: existing.String()}
+		feed.changes <- livewire.Change{Table: "recipes", ID: existing.String()}
+		synctest.Wait() // the unchanged one is compared before its generation moves
+		projects.set(existing, 4)
+		feed.changes <- livewire.Change{Table: "projects", ID: existing.String()}
+		require.Equal(t, existing, awaitFetch(t, requested), "only the moved generation fetches again")
+		select {
+		case project := <-requested:
+			t.Fatalf("an unchanged generation fetched %s", project)
+		case <-time.After(time.Second): //nolint:forbidigo // the bubble's time: a fetch still to come has started by then
+		}
+	})
 }
 
 func TestTheWebhookTargetsAreLoadedByTheFirstResyncAndKeptCurrent(t *testing.T) {

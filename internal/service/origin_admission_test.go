@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,51 +58,55 @@ func (p *lingeringProjects) ByID(ctx context.Context, id uuid.UUID) (*model.Proj
 }
 
 func TestAFetchOfAFormerLeadingPeriodChangesNothingOfTheCurrentOne(t *testing.T) {
-	periods := &leadingPeriods{}
-	var projects *lingeringProjects
-	harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) {
-		projects = &lingeringProjects{heldProjects: options.Projects.(*heldProjects), former: make(chan struct{})} //nolint:forcetypeassert // the harness's
-		options.Projects, options.Leadership = projects, periods
+	synctest.Test(t, func(t *testing.T) {
+		periods := &leadingPeriods{}
+		var projects *lingeringProjects
+		harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) {
+			projects = &lingeringProjects{heldProjects: options.Projects.(*heldProjects), former: make(chan struct{})} //nolint:forcetypeassert // the harness's
+			options.Projects, options.Leadership = projects, periods
+		})
+		project := uuid.New()
+		waitForLeading(t, harness)
+		harness.service.Request(project)
+		harness.awaitStart(t) // the first period's fetch
+
+		periods.pauseOnce()
+		require.Eventually(t, func() bool { return harness.repositories.cleaned.Load() == 2 }, 10*time.Second, time.Millisecond, "the second period began")
+		harness.service.Request(project)
+		harness.awaitStart(t) // the second period's fetch
+		close(projects.former)
+		harness.events.Await(t, "project.id", project.String()) // the first period's fetch ended
+
+		harness.service.Request(project)
+		harness.requireNoStart(t) // the second period's fetch still runs: one at a time
+		harness.service.Request(uuid.New())
+		harness.requireNoStart(t) // and holds the global bound's one slot
+		harness.projects.release(project) <- struct{}{}
+		require.Equal(t, project, harness.awaitStart(t), "the pending flag starts at the fetch's end")
+		harness.projects.release(project) <- struct{}{}
 	})
-	project := uuid.New()
-	waitForLeading(t, harness)
-	harness.service.Request(project)
-	harness.awaitStart(t) // the first period's fetch
-
-	periods.pauseOnce()
-	require.Eventually(t, func() bool { return harness.repositories.cleaned.Load() == 2 }, 10*time.Second, time.Millisecond, "the second period began")
-	harness.service.Request(project)
-	harness.awaitStart(t) // the second period's fetch
-	close(projects.former)
-	harness.events.Await(t, "project.id", project.String()) // the first period's fetch ended
-
-	harness.service.Request(project)
-	harness.requireNoStart(t, 200*time.Millisecond) // the second period's fetch still runs: one at a time
-	harness.service.Request(uuid.New())
-	harness.requireNoStart(t, 100*time.Millisecond) // and holds the global bound's one slot
-	harness.projects.release(project) <- struct{}{}
-	require.Equal(t, project, harness.awaitStart(t), "the pending flag starts at the fetch's end")
-	harness.projects.release(project) <- struct{}{}
 }
 
 func TestTheGlobalBoundRunsAtMostItsFetchesAtOnce(t *testing.T) {
-	harness := newOriginHarness(t, time.Millisecond, 2)
-	waitForLeading(t, harness)
-	projects := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
-	for _, project := range projects {
-		harness.service.Request(project)
-		time.Sleep(5 * time.Millisecond)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		harness := newOriginHarness(t, time.Millisecond, 2)
+		waitForLeading(t, harness)
+		projects := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+		for _, project := range projects {
+			harness.service.Request(project)
+			time.Sleep(5 * time.Millisecond) //nolint:forbidigo // distinct times of asking
+		}
 
-	first, second := harness.awaitStart(t), harness.awaitStart(t)
-	harness.requireNoStart(t, 100*time.Millisecond)
-	harness.projects.release(first) <- struct{}{}
-	third := harness.awaitStart(t)
+		first, second := harness.awaitStart(t), harness.awaitStart(t)
+		harness.requireNoStart(t)
+		harness.projects.release(first) <- struct{}{}
+		third := harness.awaitStart(t)
 
-	require.ElementsMatch(t, projects, []uuid.UUID{first, second, third})
-	require.Equal(t, projects[2], third, "the last to ask starts last")
-	harness.projects.release(second) <- struct{}{}
-	harness.projects.release(third) <- struct{}{}
+		require.ElementsMatch(t, projects, []uuid.UUID{first, second, third})
+		require.Equal(t, projects[2], third, "the last to ask starts last")
+		harness.projects.release(second) <- struct{}{}
+		harness.projects.release(third) <- struct{}{}
+	})
 }
 
 func TestAFetchEndsAtItsBudget(t *testing.T) {

@@ -3,7 +3,6 @@ package service_test
 import (
 	"encoding/json"
 	"testing"
-	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -119,7 +118,8 @@ func TestAHeldOutcomeWithResultsIsRecordedFromItsFinished(t *testing.T) {
 	hello.Holding = []json.RawMessage{held}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Hello(hello)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing recorded from the hello is what the test shows
+	// the welcome was read: what the hello decided is registered
+	require.False(t, application.Execution.Dispatcher.VerdictPending(assign.Assignment))
 	recorded, err := application.Runs.ByID(t.Context(), assign.Assignment)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateRunning, recorded.State, "the hello's outcome names results: it waits for its finished")

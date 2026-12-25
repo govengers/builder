@@ -46,7 +46,7 @@ func TestASettlementOfAFailedResumeIsNotSent(t *testing.T) {
 	resumes <- struct{}{}
 	select {
 	case <-failed:
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("no attempt")
 	}
 	_, err = observer.Exec(t.Context(), `UPDATE runs SET state='running', verdict=NULL, exit_code=NULL, finished_at=NULL WHERE id=$1`, run)

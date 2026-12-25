@@ -873,11 +873,14 @@ func TestAWaitingSplitRunKeepsItsPartsImagesTargets(t *testing.T) {
 		err := application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM runs WHERE parent_run = $1 AND state = 'queued'", requested.ID).Scan(&queued)
 		return err == nil && queued == 1
 	}, 20*time.Second, 10*time.Millisecond)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
-	for frame, err := other.Next(100 * time.Millisecond); err == nil; frame, err = other.Next(100 * time.Millisecond) {
-		kind, _ := protocol.TypeOf(frame)
-		require.NotEqual(t, protocol.TypeAssign, kind, "it does not hold the part's image")
-	}
+	require.Eventually(t, func() bool {
+		_, waiting := application.Execution.Dispatcher.Counts()
+		return waiting == 1
+	}, testapplication.AwaitDeadline, 5*time.Millisecond)
+	other.Capacity(1, 1, 0) // it has the free slot and not the part's image
+	other.AwaitTaken()
+	_, waiting := application.Execution.Dispatcher.Counts()
+	require.Equal(t, 1, waiting, "it does not hold the part's image")
 
 	holder.Capacity(1, 1, 0)
 	var assign protocol.Assign

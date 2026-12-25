@@ -30,7 +30,7 @@ func TestTraceTheQueueStage(t *testing.T) {
 	application := testapplication.New(t, postgres)
 	project(t, application)
 	if delay, err := time.ParseDuration(os.Getenv("QUEUE_TRACE_DIGEST")); err == nil {
-		application.Execution.Sandboxes.OnDigest(func(ctx context.Context, _ string) { time.Sleep(delay) }) // the runtime's CLI
+		application.Execution.Sandboxes.OnDigest(func(ctx context.Context, _ string) { time.Sleep(delay) }) //nolint:forbidigo // the time the fake runtime takes
 	}
 	var queue, read, answer, rest []float64
 	for index := range runs {
