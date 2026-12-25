@@ -517,7 +517,9 @@ func TestSettingsComeFromFlagsEnvironmentAndFiles(t *testing.T) {
 
 	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
 	require.Equal(t, "repository-project", harness.api.requests[0].Project, "the repository file beats the user's file")
-	require.Equal(t, cli.Connection{ServerURL: "https://user.example.com", APIKey: "user-key"}, harness.connection)
+	connection := harness.connection
+	connection.Trust = nil // TestAVerbsConnectionsShareTheirTrust
+	require.Equal(t, cli.Connection{ServerURL: "https://user.example.com", APIKey: "user-key"}, connection)
 
 	harness.options.Environment["BUILDER_PROJECT"] = "environment-project"
 	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
@@ -975,7 +977,7 @@ func newHarness(t *testing.T) *harness {
 		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {
 			require.NotNil(t, target.Settled, "a push that landed or was refused by a collection is not retried blindly")
 			require.NotNil(t, target.Waiting, "a push that waits for a server says so")
-			built.settled, target.Settled, target.Waiting = target.Settled, nil, nil
+			built.settled, target.Settled, target.Waiting, target.Trust = target.Settled, nil, nil, nil
 			built.pushes = append(built.pushes, target)
 			built.pushedCommit = taken.Commit
 			if built.interruptPush {

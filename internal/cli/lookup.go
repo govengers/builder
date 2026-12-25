@@ -39,6 +39,8 @@ type ride struct {
 	// searching hears once that the row goes on although it was to end, for at most recovery.
 	searching func(recovery time.Duration)
 	recovery  time.Duration
+	// doubt bounds the certificates that do not verify, which the patience would outlast longer.
+	doubt *netfail.Doubt
 }
 
 // connectGrace is how long an attempt without a connection goes on once its row was to end.
@@ -67,7 +69,8 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 			ending.mayHaveRun()
 		}
 		unanswered, again := r.classify(err)
-		if !again || attempts.Err() != nil {
+		unverified := netfail.Unverified(err)
+		if r.doubt.Over(unverified) || !again || attempts.Err() != nil {
 			return open, err
 		}
 		errors.As(err, &answered) // leaves the earlier one where err is none
@@ -77,7 +80,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 		}
 		if !told && ctx.Err() == nil && (unanswered || !r.quiet) {
 			told = true
-			r.lost(err, r.limits.WithDefaults().Patience)
+			r.lost(err, r.doubt.Patience(unverified, r.limits.WithDefaults().Patience))
 		}
 		failure := patience.Failure{Since: started, Unanswered: unanswered, Cause: err, Cut: spent, RetryAfter: current.asked}
 		if err = pauseAfter(waits, budget, failure); err != nil {
@@ -289,17 +292,18 @@ func keepingAnswer(err error, answered *client.Error) error {
 func (l logVerb) lookUp(ctx context.Context, runID string, read func(context.Context) error) error {
 	_, err := ride{
 		limits:   l.limits,
-		classify: lookupFailure,
+		classify: l.lookupFailure,
 		lost:     func(cause error, patience time.Duration) { l.reporter.serverLost(runID, cause, patience) },
 		quiet:    true,
 		back:     l.reporter.serverAnswers,
+		doubt:    l.trust.Doubt(),
 	}.run(ctx, ctx, read)
 	return err
 }
 
 // lookupFailure says whether a failed read may be tried again, as a follow's handshake may, and
 // whether the server gave no answer.
-func lookupFailure(err error) (unanswered, again bool) {
+func (l logVerb) lookupFailure(err error) (unanswered, again bool) {
 	var refusal *client.Error
 	if errors.As(err, &refusal) {
 		if noServer(refusal) {
@@ -308,7 +312,7 @@ func lookupFailure(err error) (unanswered, again bool) {
 		return false, refusal.Status == http.StatusTooManyRequests || refusal.Status >= http.StatusInternalServerError
 	}
 	// an answer that was read whole and does not decode is neither away nor worth asking again
-	away := noAnswer(err)
+	away := noAnswer(l.trust, err)
 	return away, away
 }
 
@@ -322,13 +326,13 @@ func noServer(refusal *client.Error) bool {
 }
 
 // noAnswer is a transport failure or timeout, or an answer that stopped on its way, that a server
-// which is back may not repeat (see netfail.Unhealable).
-func noAnswer(err error) bool {
+// which is back may not repeat (see netfail.Trust.Unhealable).
+func noAnswer(trust *netfail.Trust, err error) bool {
 	var (
 		transport   net.Error
 		interrupted *netfail.InterruptedError
 	)
-	return (errors.As(err, &transport) || errors.As(err, &interrupted)) && !netfail.Unhealable(err)
+	return (errors.As(err, &transport) || errors.As(err, &interrupted)) && !trust.Unhealable(err)
 }
 
 // followAgain ends the error of a lookup whose budget was spent with the command to repeat.

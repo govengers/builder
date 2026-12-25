@@ -332,7 +332,7 @@ func (r *runVerb) pushTarget(requested RequestedRun, attempt *pushAttempt) push.
 			attempt.seen = &run
 			return true
 		},
-		Waiting: r.reporter.pushFailing,
+		Waiting: r.reporter.pushFailing, Trust: r.settings.trust,
 	}
 }
 

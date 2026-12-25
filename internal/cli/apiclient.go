@@ -28,6 +28,7 @@ type APIClient struct {
 	// interrupt while the server may have made the run.
 	patience patience.Limits
 	recovery time.Duration
+	trust    *netfail.Trust
 }
 
 // APIClientOptions configure an APIClient. ServerURL is the server's base URL without the API's
@@ -47,6 +48,9 @@ type APIClientOptions struct {
 	Recovery time.Duration
 	// Transport replaces Go's default transport (tests); nil takes the default.
 	Transport http.RoundTripper
+	// Trust hears of a verified certificate and, after one, lets a request outlast one that does
+	// not verify; nil hears nothing.
+	Trust *netfail.Trust
 }
 
 // defaultRequestTimeout bounds a request of the API when the options name none.
@@ -102,7 +106,7 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 		APIKey:  options.APIKey,
 		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
 		// client of their own whose timeout covers the answer's body.
-		HTTP:           &http.Client{Timeout: timeout, Transport: heeding(NamedTransport(netfail.Transport(transport), options.Version))},
+		HTTP:           &http.Client{Timeout: timeout, Transport: heeding(NamedTransport(options.Trust.Watching(netfail.Transport(transport)), options.Version))},
 		RequestTimeout: timeout,
 	})
 	if err != nil {
@@ -112,7 +116,7 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	if recovery <= 0 {
 		recovery = defaultRecovery
 	}
-	return &APIClient{client: generated, patience: options.Patience, recovery: recovery}, nil
+	return &APIClient{client: generated, patience: options.Patience, recovery: recovery, trust: options.Trust}, nil
 }
 
 // UserAgent names the CLI's release in its requests; empty is "dev".
@@ -171,13 +175,13 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	// unresolved says that an attempt before the one on its way may have made the run
 	unresolved := false
 	row := ride{
-		limits: c.patience, classify: requestFailure, lost: request.Lost, back: request.Back,
+		limits: c.patience, classify: c.requestFailure, lost: request.Lost, back: request.Back,
 		open: func(err error, sent bool) bool {
 			open := fateOf(err, sent) == unknownFate
 			unresolved = unresolved || open
 			return open
 		},
-		searching: request.Searching, recovery: c.recovery,
+		searching: request.Searching, recovery: c.recovery, doubt: c.trust.Doubt(),
 	}
 	if row.lost == nil {
 		row.lost = func(error, time.Duration) {}
@@ -223,10 +227,10 @@ var errNoRun = errors.New("the server's answer to the request of the run names n
 
 // requestFailure says whether a run's request may be sent again: nobody serves (502, 503, 504),
 // no answer came and the failure may heal (a refused connection or a timeout, not a host that
-// does not resolve or a TLS handshake that failed, see netfail.Unhealable), an answer came that
+// does not resolve or a TLS handshake that failed, see netfail.Trust.Unhealable), an answer came that
 // does not decode, or the transport's own resend of an attempt met its Idempotency-Key
 // (not_replayable, in_progress). Any other refusal is final.
-func requestFailure(err error) (unanswered, again bool) {
+func (c *APIClient) requestFailure(err error) (unanswered, again bool) {
 	var refusal *client.Error
 	if client.IsNotReplayable(err) || (errors.As(err, &refusal) && refusal.Code == livewire.CodeInProgress) {
 		// net/http sent an attempt again by itself, under the attempt's Idempotency-Key, after
@@ -239,7 +243,7 @@ func requestFailure(err error) (unanswered, again bool) {
 		away := noServer(refusal)
 		return away, away
 	}
-	return noAnswer(err), !netfail.Unhealable(err) // the request may or may not have reached the server
+	return noAnswer(c.trust, err), !c.trust.Unhealable(err) // the request may or may not have reached the server
 }
 
 // Run reads one run.

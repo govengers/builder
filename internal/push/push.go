@@ -28,6 +28,7 @@ import (
 
 	"github.com/govengers/builder/internal/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/netfail"
 	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -49,6 +50,9 @@ type Target struct {
 	// Waiting, when set, hears once per step of a push that the server is away and for how long
 	// the step is tried.
 	Waiting func(cause error, patience time.Duration)
+	// Trust is the command's: once a certificate of the server has verified, git's failure to
+	// verify one is tried again, as a proxy that has not loaded the server's passes.
+	Trust *netfail.Trust
 }
 
 const redacted = "[redacted]"
@@ -269,15 +273,19 @@ func commitToPush(ctx context.Context, scratch string, taken snapshot.Snapshot, 
 func (s pushSession) retrying(ctx context.Context, attempt func() error) error {
 	budget := patience.New(s.pusher.limits)
 	told := false
+	doubt := s.target.Trust.Doubt()
 	for {
 		err := attempt()
 		if err == nil || ctx.Err() != nil || refusedForGood(err) {
 			return err
 		}
-		// a push the server could not store is as one nobody answered: the same outage, outlasted
-		// by patience
-		away := errors.Is(err, errSilent) || matches(err, noLeaderAnswer) || matches(err, askedAgain) ||
-			(matches(err, endedInProtocol) && !matches(err, passingAnswer))
+		unverified := matches(err, unverifiedCertificate)
+		// git has a trust store of its own: one that never knew the server's certificate would
+		// outlast the whole patience
+		if doubt.Over(unverified) {
+			return err
+		}
+		away := s.away(err, unverified)
 		if !away && !matches(err, passingAnswer) {
 			return err
 		}
@@ -287,7 +295,7 @@ func (s pushSession) retrying(ctx context.Context, attempt func() error) error {
 		}
 		if away && !told && s.target.Waiting != nil {
 			told = true
-			s.target.Waiting(redact(err, s.target), s.pusher.limits.Patience)
+			s.target.Waiting(redact(err, s.target), doubt.Patience(unverified, s.pusher.limits.Patience))
 		}
 		if budget.Await(ctx, pause) != nil {
 			return err
@@ -297,6 +305,14 @@ func (s pushSession) retrying(ctx context.Context, attempt func() error) error {
 			return err
 		}
 	}
+}
+
+// away says whether a failed push is as one nobody answered. A push the server could not store
+// is one too: the same outage, outlasted by patience.
+func (s pushSession) away(err error, unverified bool) bool {
+	return errors.Is(err, errSilent) || matches(err, noLeaderAnswer) || matches(err, askedAgain) ||
+		(matches(err, endedInProtocol) && !matches(err, passingAnswer)) ||
+		(s.target.Trust.Reached() && unverified)
 }
 
 // settled asks the caller, within what is left of the patience, whether there is nothing left to
@@ -324,6 +340,11 @@ var (
 		`Empty reply from server|Operation too slow|transfer closed with|was not closed cleanly`)
 	// passingAnswer is a server's own failure that may pass.
 	passingAnswer = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)`)
+	// unverifiedCertificate is what curl, with any of its TLS libraries, says of a certificate
+	// that does not verify.
+	unverifiedCertificate = regexp.MustCompile(`SSL certificate (problem|verification failed|OpenSSL verify result)|` +
+		`server (certificate )?verification failed|SSL: certificate subject name|` +
+		`no alternative certificate subject name|SSL peer certificate`)
 	// endedInProtocol is what git says of an answer that ended in order as HTTP and in the middle
 	// of git's protocol, as of a leader that goes while it answers: no status, no curl code. A
 	// refusal ends like that too, behind the line that says why, so those are asked first.
