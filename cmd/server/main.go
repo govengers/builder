@@ -481,6 +481,8 @@ type applicationOptions struct {
 	Prepared     *prepared
 	Figures      figuresConfiguration
 	Housekeeping housekeepingConfiguration
+	// StartupBound bounds each read of the start on its own; 0 is startupBound.
+	StartupBound time.Duration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
 	// Standbys says that other servers wait to take over (B85).
@@ -726,7 +728,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	}); err != nil {
 		return nil, err
 	}
-	if err := requireSealKeys(ctx, created.secrets, projectRepository, options.Emitter); err != nil {
+	if err := sealKeysRead(ctx, options, created.secrets, projectRepository); err != nil {
 		return nil, err
 	}
 	var failures [6]error

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,6 +55,8 @@ type front struct {
 	address *leaderaddress.Address
 	// checkStorage replaces the check of the data directory in tests; nil is datadir.Probe.
 	checkStorage func(string) error
+	// startupBound replaces startupBound in tests; 0 is that one.
+	startupBound time.Duration
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
 	// replicas serves the routes between replicas, with STANDBYS only (B166).
@@ -296,6 +299,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	wired := values.applicationOptions()
 	wired.Pool, wired.Leader, wired.Installation, wired.Prepared, wired.Cut = pool, leader, installation, ready, front.cut
 	wired.Health, wired.Emitter, wired.Metrics, wired.AgentAbsence = front.health, front.emitter, front.metricsRegistry, front.absence
+	wired.StartupBound = front.startupBound
 	running, err := copies.application(ctx, wired)
 	if err != nil {
 		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start
@@ -411,7 +415,7 @@ func (values *configuration) applicationOptions() *applicationOptions {
 // Then it hands the API's listener to the router and readiness to the application. Until then
 // the standby's handler answers, liveness 200 and everything else 503.
 func (f *front) publish(ctx context.Context, running *application, bootstrapAdminKey string) error {
-	if err := running.startupTasks(ctx, f.emitter, bootstrapAdminKey); err != nil {
+	if err := running.startupTasks(ctx, f.emitter, bootstrapAdminKey, f.startupBound); err != nil {
 		return stopped(ctx, err)
 	}
 	f.current.Store(running)
@@ -423,23 +427,50 @@ func (f *front) publish(ctx context.Context, running *application, bootstrapAdmi
 	return nil
 }
 
-// startupTasks run the startup's writes once the server leads, each fenced like every write: a
-// pause during them (B81: a loss during the start pauses) ends them, and they run again once the
-// server leads again; both are idempotent. Any other failure fails the start.
-func (a *application) startupTasks(ctx context.Context, emitter wideevent.Emitter, bootstrapAdminKey string) error {
+// startupBound is how long each database call of a start may take between the admission and the
+// router's start. Nothing else ends one that never answers, and the server would stay closed for as
+// long as it leads.
+const startupBound = 30 * time.Second
+
+// withinBound runs call with a bound of its own, startupBound for 0, and says whether the bound cut
+// it: such a call is no failure of the start, and runs again.
+func withinBound(ctx context.Context, bound time.Duration, call func(ctx context.Context) error) (cut bool, err error) {
+	bounded, stop := context.WithTimeout(ctx, cmp.Or(bound, startupBound))
+	defer stop()
+	err = call(bounded)
+	return err != nil && ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded), err
+}
+
+// startupTasks run the startup's writes once the server leads, each fenced like every write and
+// bounded on its own: a pause during them (B81: a loss during the start pauses) ends them, and they
+// run again once the server leads again, as they do after a bound cut the admin key or the
+// housekeeping request; all are idempotent. The facts' maintenance never stops the start. Any other
+// failure fails it.
+func (a *application) startupTasks(ctx context.Context, emitter wideevent.Emitter, bootstrapAdminKey string, bound time.Duration) error {
+	maintained := false // once: a schedule runs it again, and a cut one may have paused the server
 	for {
 		if err := a.leader.Await(ctx); err != nil {
 			return err
 		}
 		fenced, release := a.leader.FenceContext(ctx)
-		err := bootstrapAdmin(fenced, emitter, a.keys, bootstrapAdminKey)
+		cut, err := withinBound(fenced, bound, func(ctx context.Context) error {
+			return bootstrapAdmin(ctx, emitter, a.keys, bootstrapAdminKey)
+		})
 		if err == nil {
-			maintainFacts(fenced, emitter, a.facts)
-			err = requestHousekeeping(fenced, emitter, a.housekeeping)
+			if !maintained {
+				maintained = true
+				_, _ = withinBound(fenced, bound, func(ctx context.Context) error {
+					maintainFacts(ctx, emitter, a.facts)
+					return nil
+				})
+			}
+			cut, err = withinBound(fenced, bound, func(ctx context.Context) error {
+				return requestHousekeeping(ctx, emitter, a.housekeeping)
+			})
 		}
 		paused := errors.Is(context.Cause(fenced), leadership.ErrNotLeading)
 		release()
-		if err == nil || !paused || ctx.Err() != nil {
+		if err == nil || !cut && !paused || ctx.Err() != nil {
 			return err
 		}
 	}
