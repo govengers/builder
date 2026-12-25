@@ -140,9 +140,12 @@ func TestAStartAcceptsNothingWhereEveryBaseIsThere(t *testing.T) {
 	kept := newKeeping(t, testapplication.ExecutionOptions{MaximumBaseRefs: 100, IntakeRemote: func(remote *git.Repositories) service.Remote {
 		return acceptCounter{Repositories: remote, accepts: &accepts, listings: &listings}
 	}}, 0)
-	for number := range 60 {
+	// One push cannot tell a listing per project from a listing per push; three can.
+	for number := range 3 {
 		kept.caller.Write("main.go", "package main // "+strconv.Itoa(number)+"\n")
 		run := kept.push(t, kept.snapshot(t, ""))
+		require.NotEmpty(t, kept.pack(t, run.ID).Tip, "the record holds the push")
+		require.NotEmpty(t, kept.base(t, run.ID), "with its base there")
 		_, err := kept.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: run.ID}, nil)
 		require.NoError(t, err)
 	}
