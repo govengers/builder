@@ -112,7 +112,7 @@ func TestTakeoverOfALeaderThatStandsStill(t *testing.T) {
 	raised, led := installed.requireTakeover(t, fault, frozenTakeover, epoch)
 	time.Sleep(time.Until(fault.Add(frozenFor)))
 	requireDeposed(t, installed.leader)
-	copies := requireUnchanged(t, before, installed.leader.data, run, waiting.running)
+	copies := requireUnchanged(t, before, installed.leader.data, installed.raisedAt(t), run, waiting.running)
 	copied := copies[0]
 	waiting.copied = copies[1]
 	installed.agent.requireLost(t, "the agent's socket", fault, frozenLost)

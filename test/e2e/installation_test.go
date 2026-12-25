@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"net"
@@ -547,6 +548,13 @@ func (i *installation) requireTakeover(t *testing.T, fault time.Time, bound time
 	return raised, led
 }
 
+// raisedAt is the database's time of the last raise of the epoch.
+func (i *installation) raisedAt(t *testing.T) (raised time.Time) {
+	t.Helper()
+	require.NoError(t, connect(t, i.database).QueryRow(t.Context(), "SELECT acquired_at FROM leadership").Scan(&raised))
+	return raised
+}
+
 func requireWholeRepositories(t *testing.T, data string) {
 	t.Helper()
 	require.NoError(t, filepath.WalkDir(data, func(path string, entry fs.DirEntry, err error) error {
@@ -560,14 +568,14 @@ func requireWholeRepositories(t *testing.T, data string) {
 }
 
 // filesOf are the files below a server's directory, its repositories' refs among them, each with
-// what it holds. Not the file a server writes and removes again to check its disk: it may be
-// there at one look and gone at the next.
+// what it holds. Not what may be there at one look and gone at the next: the file a server writes
+// and removes again to check its disk, and the temporary file a write is renamed from.
 func filesOf(t *testing.T, directory string) map[string]string {
 	t.Helper()
 	files := map[string]string{}
 	probe := filepath.Join(directory, "probe")
 	require.NoError(t, filepath.WalkDir(directory, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.Type().IsRegular() || path == probe {
+		if err != nil || !entry.Type().IsRegular() || path == probe || strings.HasPrefix(entry.Name(), ".copy-") {
 			return err
 		}
 		content, err := os.ReadFile(path) //nolint:gosec // G304: a file of this test's server
@@ -580,11 +588,34 @@ func filesOf(t *testing.T, directory string) map[string]string {
 	return files
 }
 
-// requireUnchanged fails unless the server's directory holds the files it held. The logs of the
-// runs under way, the server's own copies of the agent's, may have grown: a server that runs
+// copiedUntil is the file in which a server says until when its disk held what the record said.
+const copiedUntil = "/copied-until"
+
+// movedOnlyUntil fails unless copied-until says what it said or a later time, and no later than
+// latest: a leader writes it once more for a confirmation the database answered while it still
+// led, however late that write reaches the disk. A time past latest is refused also where the
+// file did not change: it is no time of a confirmation.
+func movedOnlyUntil(before, after string, latest time.Time) error {
+	held, err := time.Parse(time.RFC3339Nano, before)
+	if err != nil {
+		return fmt.Errorf("copied-until before: %w", err)
+	}
+	holds, err := time.Parse(time.RFC3339Nano, after)
+	if err != nil {
+		return fmt.Errorf("copied-until after: %w", err)
+	}
+	if holds.Before(held) || holds.After(latest) {
+		return fmt.Errorf("copied-until went from %s to %s, not forward and at most to %s", before, after, latest.UTC().Format(time.RFC3339Nano))
+	}
+	return nil
+}
+
+// requireUnchanged fails unless the server's directory holds the files it held; copied-until may
+// have moved up to copiedBy, the last moment of a confirmation the server can have had. The logs
+// of the runs under way, the server's own copies of the agent's, may have grown: a server that runs
 // again reads the frames that waited for it on the socket. No byte it held may change. It answers
 // those copies in the runs' order, each of which has to be a beginning of what the command wrote.
-func requireUnchanged(t *testing.T, before map[string]string, directory string, running ...string) (copies []string) {
+func requireUnchanged(t *testing.T, before map[string]string, directory string, copiedBy time.Time, running ...string) (copies []string) {
 	t.Helper()
 	after := filesOf(t, directory)
 	for _, run := range running {
@@ -596,8 +627,32 @@ func requireUnchanged(t *testing.T, before map[string]string, directory string, 
 		}
 	}
 	require.Equal(t, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)), "the files of the former leader's directory")
+	require.NoError(t, movedOnlyUntil(before[copiedUntil], after[copiedUntil], copiedBy), "the former leader changed %s", copiedUntil)
+	after[copiedUntil] = before[copiedUntil]
 	for path, held := range before {
 		require.Equal(t, held, after[path], "the former leader changed %s", path)
 	}
 	return copies
+}
+
+// The one file a former leader may still write after the test looked at its directory, and how.
+func TestCopiedUntilMayOnlyMoveForwardToTheFault(t *testing.T) {
+	t.Parallel()
+	held := time.Date(2026, 1, 2, 3, 4, 5, 600_000_000, time.UTC)
+	latest := held.Add(time.Second)
+	written := func(at time.Time) string { return at.Format(time.RFC3339Nano) }
+	for name, tried := range map[string]struct {
+		after string
+		stays bool
+	}{
+		"the same":              {written(held), true},
+		"earlier":               {written(held.Add(-time.Microsecond)), false},
+		"later, up to the time": {written(latest), true},
+		"too late":              {written(latest.Add(time.Microsecond)), false},
+		"missing":               {"", false},
+	} {
+		err := movedOnlyUntil(written(held), tried.after, latest)
+		assert.Equal(t, tried.stays, err == nil, "%s: %v", name, err)
+	}
+	assert.Error(t, movedOnlyUntil(written(held), written(held), held.Add(-time.Second)), "unchanged, and past the time")
 }
