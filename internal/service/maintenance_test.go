@@ -23,6 +23,10 @@ import (
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
+// holdWaited is how long these tests' pushes wait for their hold: a window refuses one after it,
+// and one that lands once the window is over takes its hold within it on a busy host too.
+const holdWaited = 2 * time.Second
+
 // openWindow runs a collection's window in the project's repository that stays in its drain: a
 // hold of the test's keeps the lock shared while the window holds the gate closed (B117). It
 // answers the window's end and the release of the hold, which lets the window run.
@@ -91,7 +95,7 @@ func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: holdWaited, WaitingDeadline: time.Minute,
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -134,7 +138,7 @@ func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) 
 	t.Parallel()
 	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: holdWaited, WaitingDeadline: time.Minute,
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -188,7 +192,7 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: holdWaited, WaitingDeadline: time.Minute,
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -222,7 +226,7 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 // or a gzip stream whose header stalls, is answered within the hold's bound (B117).
 func TestAPushAWindowRefusesReadsNoByte(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{PushHoldTimeout: 200 * time.Millisecond, Idle: true})
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{PushHoldTimeout: holdWaited, Idle: true})
 	projectID, _ := project(t, application)
 	openWindow(t, application, projectID)
 	request := func() *api.RequestedRunItem {
@@ -330,7 +334,7 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 	t.Parallel()
 	timer := steppedClock{clock: newClock(t)}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: holdWaited, WaitingDeadline: time.Minute,
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)

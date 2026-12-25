@@ -29,12 +29,8 @@ type mirrorResets struct {
 }
 
 func (m *mirrorResets) ResetMirror(_ context.Context, project uuid.UUID, urlGeneration int64) error {
-	free := make(chan struct{})
-	go func() { mustLock(m.locks, project)(); close(free) }()
-	select {
-	case <-free:
+	if !m.locks.Held(project) {
 		return errors.New("reset outside the project's lock")
-	case <-time.After(20 * time.Millisecond):
 	}
 	if m.fail != nil {
 		return m.fail
@@ -127,7 +123,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	publication.Project, publication.OriginGeneration = created.ID, created.OriginGeneration
 	published := make(chan error, 1)
 	go func() { _, err := publisher.Publish(t.Context(), publication); published <- err }()
-	time.Sleep(50 * time.Millisecond) // past the fence's read, waiting for its hold
+	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room to reach the wait; a later one passes too
 
 	moved, err := projects.Update(ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 	require.NoError(t, err)
@@ -202,7 +198,7 @@ type delayedReset struct {
 
 func (d *delayedReset) ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
 	select {
-	case <-time.After(d.delay):
+	case <-time.After(d.delay): //nolint:forbidigo // the time the fake reset takes
 	case <-ctx.Done():
 		d.mutex.Lock()
 		d.cut = ctx.Err()
@@ -499,7 +495,7 @@ func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T
 		_, err := newFencedPublisher(t, fixture, store).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
 		published <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room to reach the wait; a later one passes too
 	engine, err := fixture.pool.Begin(t.Context())
 	require.NoError(t, err)
 
@@ -588,7 +584,7 @@ func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing
 		_, err := fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 		other <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room to reach the wait; a later one passes too
 
 	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}}) // its second call asks for the lock
 

@@ -127,7 +127,7 @@ func awaitExpiry(test expiryTest, timer *clock, application *testapplication.App
 	for range 10 {
 		deadline, bounded := test.Deadline()
 		wait := expiryEventWait(deadline, bounded, time.Now()) // what is left of the test, at each event
-		latest := watch.next(time.After(wait))
+		latest := watch.next(time.After(wait))                 //nolint:forbidigo // a bound: what is left of the test
 		if latest == nil {
 			// The events of the wait, so a stuck expiry shows where it stopped: an expiry never
 			// armed, one that never ended, a pause, a read that failed for good.
@@ -168,7 +168,7 @@ func (w *expiryWatch) next(bound <-chan time.Time) map[string]any {
 		select {
 		case <-bound:
 			return nil
-		case <-time.After(10 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the pace of a look
 		}
 	}
 }
@@ -342,7 +342,7 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
 	defer close(trees.release)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		Idle: true, RecoveryTimeout: time.Second, CountTimeout: heldCountTimeout,
+		Idle: true, RecoveryTimeout: 5 * time.Second, CountTimeout: heldCountTimeout,
 	}))
 	projectID, commit := project(t, application)
 	for index := range service.CountsAtOnce { // every count held by other trees

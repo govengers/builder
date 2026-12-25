@@ -171,6 +171,7 @@ func TestAnUnreadableHeaderAtTheLastLookEndsNothing(t *testing.T) {
 // countedWhole is a repository whose lookups hang once armed, counted.
 type countedWhole struct {
 	*git.Repositories
+	clock *stepClock
 	armed atomic.Bool
 	looks atomic.Int32
 }
@@ -180,8 +181,7 @@ func (r *countedWhole) Whole(ctx context.Context, project uuid.UUID, object stri
 		return r.Repositories.Whole(ctx, project, object)
 	}
 	r.looks.Add(1)
-	<-ctx.Done()
-	return ctx.Err()
+	return r.clock.hang(ctx)
 }
 
 // The last look asks once for the commit another run brought, a waiting run's and a queued
@@ -197,16 +197,19 @@ func TestTheLastLookAsksForACommitOnce(t *testing.T) {
 			remote := &countedWhole{Repositories: kept.application.Execution.Remote}
 			now := time.Now()
 			attempts := 0
-			caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-				Record: &tableRecord{RunRepository: kept.record, away: pack.ReceiveID}, Remote: remote, RunService: kept.application.Runs,
-				ProofBound: 2 * time.Second, Now: func() time.Time { return now },
+			options := &service.CatchUpOptions{
+				Record: &tableRecord{RunRepository: kept.record, away: pack.ReceiveID}, RunService: kept.application.Runs,
+				Now: func() time.Time { return now },
 				Admit: func(id uuid.UUID) (func(), bool) {
 					if attempts++; attempts == 4 {
 						remote.armed.Store(true)
 					}
 					return kept.application.Execution.Intake.TryAdmit(id)
 				},
-			})
+			}
+			remote.clock = catchUpClock(t, options)
+			options.Remote = remote
+			caughtUp, err := service.NewCatchUp(options)
 			require.NoError(t, err)
 			require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 			require.Equal(t, 2, attempts)
@@ -319,6 +322,7 @@ func TestARunTakenOnIsLookedAtUnderItsAdmission(t *testing.T) {
 // commit, and every tree read fails; order is which runs' refs were asked for.
 type slowFirst struct {
 	*git.Repositories
+	clock *stepClock
 	slow  uuid.UUID
 	order []uuid.UUID
 }
@@ -326,8 +330,7 @@ type slowFirst struct {
 func (r *slowFirst) PushedRefs(ctx context.Context, _, run uuid.UUID) (model.PushedRefs, error) {
 	r.order = append(r.order, run)
 	if run == r.slow {
-		<-ctx.Done()
-		return model.PushedRefs{}, ctx.Err()
+		return model.PushedRefs{}, r.clock.hang(ctx)
 	}
 	return model.PushedRefs{}, errInterrupted
 }
@@ -341,7 +344,10 @@ func TestAReplayThatRanOutOfTimeInOneStageGoesLast(t *testing.T) {
 	t.Parallel()
 	kept, first, second := twoDependent(t)
 	remote := &slowFirst{Repositories: kept.application.Execution.Remote, slow: first.ID}
-	caughtUp, _ := steppedCatchUp(t, kept, &service.CatchUpOptions{Remote: remote, ReplayBound: 500 * time.Millisecond})
+	options := &service.CatchUpOptions{}
+	remote.clock = catchUpClock(t, options)
+	options.Remote = remote
+	caughtUp, _ := steppedCatchUp(t, kept, options)
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 
@@ -440,6 +446,7 @@ func TestTheLastLookEndsByTheStateItRead(t *testing.T) {
 // hangingTrees is a repository whose tree reads hang once armed, counted; before, they fail.
 type hangingTrees struct {
 	*git.Repositories
+	clock *stepClock
 	armed atomic.Bool
 	looks atomic.Int32
 }
@@ -449,8 +456,7 @@ func (r *hangingTrees) TreeOf(ctx context.Context, _ uuid.UUID, _ string) (strin
 		return "", errInterrupted
 	}
 	r.looks.Add(1)
-	<-ctx.Done()
-	return "", ctx.Err()
+	return "", r.clock.hang(ctx)
 }
 
 // A tree is asked for once under an admission, a waiting run's and a queued one's: a read that
@@ -467,15 +473,18 @@ func TestTheLastLookAsksForATreeOnce(t *testing.T) {
 			remote := &hangingTrees{Repositories: kept.application.Execution.Remote}
 			now := time.Now()
 			attempts := 0
-			caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-				Record: kept.record, Remote: remote, RunService: kept.application.Runs,
-				Now: func() time.Time { return now }, ProofBound: 500 * time.Millisecond,
+			options := &service.CatchUpOptions{
+				Record: kept.record, RunService: kept.application.Runs,
+				Now: func() time.Time { return now },
 				Admit: func(id uuid.UUID) (func(), bool) {
 					attempts++
 					remote.armed.Store(attempts == run.last)
 					return kept.application.Execution.Intake.TryAdmit(id)
 				},
-			})
+			}
+			remote.clock = catchUpClock(t, options)
+			options.Remote = remote
+			caughtUp, err := service.NewCatchUp(options)
 			require.NoError(t, err)
 			require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 			now = now.Add(11 * time.Minute)
@@ -491,14 +500,14 @@ func TestTheLastLookAsksForATreeOnce(t *testing.T) {
 // later one fails at once; order is which commits were asked for.
 type slowOnce struct {
 	*git.Repositories
+	clock *stepClock
 	order []string
 }
 
 func (r *slowOnce) TreeOf(ctx context.Context, _ uuid.UUID, commit string) (string, error) {
 	r.order = append(r.order, commit)
 	if len(r.order) == 1 {
-		<-ctx.Done()
-		return "", ctx.Err()
+		return "", r.clock.hang(ctx)
 	}
 	return "", errInterrupted
 }
@@ -517,9 +526,10 @@ func TestASlowProofStaysLastThroughAQuickFailure(t *testing.T) {
 	_, err := kept.record.SweepPushedPacks(t.Context(), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	remote := &slowOnce{Repositories: kept.application.Execution.Remote}
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: kept.record, Remote: remote, RunService: kept.application.Runs, ProofBound: 500 * time.Millisecond, Admit: kept.application.Execution.Intake.TryAdmit,
-	})
+	options := &service.CatchUpOptions{Record: kept.record, RunService: kept.application.Runs, Admit: kept.application.Execution.Intake.TryAdmit}
+	remote.clock = catchUpClock(t, options)
+	options.Remote = remote
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	for range 2 {

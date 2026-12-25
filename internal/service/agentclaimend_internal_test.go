@@ -94,7 +94,7 @@ func TestAWelcomeLeavesAStandingClaim(t *testing.T) {
 	log := taking.ended(8, 59900*time.Millisecond)
 	dispatch.claimOwed(t.Context(), []OwedLog{log})
 	require.NoError(t, dispatch.ReceivedLog(log.Agent, 0, protocol.EncodeLog(protocol.LogBytes{Assignment: log.ID, Fence: log.Fence, Data: []byte("abcd")})))
-	time.Sleep(time.Until(log.EndedAt.Add(logCompletion)))
+	time.Sleep(time.Until(log.EndedAt.Add(logCompletion))) //nolint:forbidigo // the log's completion time has to pass
 	expire()
 	require.NotNil(t, dispatch.copies[log.ID])
 	run := &model.Run{ID: log.ID, AgentID: &log.Agent, State: model.RunStateFinished, FinishedAt: log.EndedAt, Assignment: &model.Assignment{Agent: log.Agent, Fence: log.Fence}}

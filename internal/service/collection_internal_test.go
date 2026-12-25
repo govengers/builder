@@ -119,7 +119,7 @@ func (r *collectingRemote) Collect(ctx context.Context, project uuid.UUID, optio
 		return model.Collection{Result: model.CollectionNoRoom, Reason: err}
 	}
 	defer release()
-	time.Sleep(r.took)
+	time.Sleep(r.took) //nolint:forbidigo // the time the fake takes
 	if r.results[project] == model.CollectionCollected {
 		r.collectedAt[project] = time.Now()
 	}

@@ -200,18 +200,23 @@ func TestSettlingALogIsNotCutInItsCommit(t *testing.T) {
 	pool := setup.application.Pool
 	_, err := pool.Exec(t.Context(), "UPDATE run_unit_logs SET settled = false WHERE run_id = $1", setup.run)
 	require.NoError(t, err)
-	_, err = pool.Exec(t.Context(), `CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END';
-		CREATE CONSTRAINT TRIGGER linger AFTER UPDATE ON run_unit_logs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()`)
-	require.NoError(t, err)
 	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: pool})
 	require.NoError(t, err)
-	bounded, cancel := database.BoundContext(t.Context(), time.Second)
+	bounded, cancel := database.BoundContext(t.Context(), time.Hour)
 	defer cancel()
+	_, deadlined := bounded.Deadline()
+	require.False(t, deadlined, "a commit would take it for its own")
+	done := make(chan struct{})
+	var settled bool
 
-	settled, err := units.SettleLog(bounded, setup.run)
+	held, err := boundEndsInCommit(t, pool, "run_unit_logs", func() { close(done) }, func() (err error) {
+		settled, err = units.SettleLog(outOfTime{bounded, done}, setup.run)
+		return err
+	})
 
 	require.NoError(t, err)
 	require.True(t, settled)
+	require.Equal(t, 1, held, "its bound ended in its commit")
 }
 
 // A build's log that cannot be opened is still claimed: neither its readers nor the run's log

@@ -156,7 +156,7 @@ func (d *doubted) execute(t *testing.T, statement string, arguments ...any) {
 func (d *doubted) nothingUntilConfirmed(t *testing.T) {
 	t.Helper()
 	for {
-		frame, err := d.agent.Next(500 * time.Millisecond)
+		frame, err := d.agent.Next(noEventWait) // no event says that no frame is still to come
 		if err != nil {
 			break
 		}

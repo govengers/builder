@@ -57,7 +57,14 @@ func TestAnAgentsRunRecordsItsStagesAndItsLaunch(t *testing.T) {
 	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: assign.Assignment, Fence: assign.Fence, Sandbox: "sandbox-2"})
 	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: assign.Assignment, Fence: assign.Fence + 1, Sandbox: "sandbox-3"})
 	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: uuid.New(), Fence: 1, Sandbox: "sandbox-4"}) // another assignment's: nothing
-	time.Sleep(200 * time.Millisecond)                                                                                 //nolint:forbidigo // nothing changes is what the test shows
+	// The releases are written one by one in the order they came: once a later run's is in the record,
+	// the ones before it were dealt with.
+	agent.Capacity(2, 1, assign.Seq)
+	later := requestRef(t, application, assign.Commit)
+	var next protocol.Assign
+	agent.Read(protocol.TypeAssign, &next)
+	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: next.Assignment, Fence: next.Fence, Sandbox: "sandbox-5"})
+	awaitRun(t, application, later, func(run model.Run) bool { return run.Assignment != nil && run.Assignment.SandboxID == "sandbox-5" })
 	require.Equal(t, "sandbox-1", awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).Assignment.SandboxID)
 	var stages []model.Stage
 	for _, stage := range finished.StageDurations() {
@@ -70,7 +77,7 @@ func TestAnAgentsRunRecordsItsStagesAndItsLaunch(t *testing.T) {
 		launch := agentMetric(t, application, "builder_runs_launch_seconds", map[string]string{"sandbox": "ready"})
 		return launch != nil && launch.GetHistogram().GetSampleCount() == 1
 	}, 5*time.Second, 10*time.Millisecond)
-	require.InDelta(t, 1, agentMetric(t, application, "builder_assignments_total", map[string]string{"outcome": "sent"}).GetCounter().GetValue(), 0)
+	require.InDelta(t, 2, agentMetric(t, application, "builder_assignments_total", map[string]string{"outcome": "sent"}).GetCounter().GetValue(), 0) // this run's and the later one's
 	stage := agentMetric(t, application, "builder_runs_stage_duration_seconds", map[string]string{"stage": "deliver"})
 	require.NotNil(t, stage)
 	require.Equal(t, uint64(1), stage.GetHistogram().GetSampleCount())

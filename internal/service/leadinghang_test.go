@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -323,11 +325,10 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 }
 
 // The bound of a write cuts its statements and never its commit: a split run of eight parts whose
-// every commit takes longer than the bound is merged all the same. A deadline would cut each of
+// bounds end in every commit that changes a run is merged all the same. A deadline would cut each of
 // these commits, whose outcome then is unknown, which pauses the leader.
 func TestACommitSlowerThanItsBoundIsNotCut(t *testing.T) {
 	t.Parallel()
-	const bound, commit = time.Second, "1.5"
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	var declared []api.RecipePart
 	for _, name := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
@@ -338,18 +339,31 @@ func TestACommitSlowerThanItsBoundIsNotCut(t *testing.T) {
 	for _, part := range partsOfRun(t, application, split) {
 		finishPart(t, application, part, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
 	}
-	_, err := application.Pool.Exec(t.Context(), `CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(`+commit+`); RETURN NULL; END';
-		CREATE CONSTRAINT TRIGGER linger AFTER UPDATE ON runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()`)
-	require.NoError(t, err)
+	var mutex sync.Mutex
+	var cut func() // ends the bound handed out last, the one the commit in hand began in
 	merger, err := service.NewPartsService(&service.PartsServiceOptions{
 		RunService: application.Runs, Remote: application.Execution.Remote, Logs: application.Execution.Logs, Emitter: application.Events,
 		WithTimeout: func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-			return database.BoundContext(ctx, bound)
+			bounded, cancel := database.BoundContext(ctx, time.Hour)
+			_, deadlined := bounded.Deadline()
+			assert.False(t, deadlined, "a commit would take it for its own")
+			done := make(chan struct{})
+			mutex.Lock()
+			defer mutex.Unlock()
+			cut = sync.OnceFunc(func() { close(done) })
+			return outOfTime{bounded, done}, cancel
 		},
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, merger.Settle(t.Context(), split))
+	held, err := boundEndsInCommit(t, application.Pool, "runs", func() {
+		mutex.Lock()
+		defer mutex.Unlock()
+		cut()
+	}, func() error { return merger.Settle(t.Context(), split) })
+
+	require.NoError(t, err)
+	require.Positive(t, held, "bounds ended in its commits")
 
 	require.Equal(t, model.VerdictGreen, awaitEnd(t, application, split).Verdict)
 }

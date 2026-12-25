@@ -418,34 +418,36 @@ func (resyncingFeed) Run(ctx context.Context, _ func(livewire.Change), resync fu
 // every stale row: no row stays connected until the next resynchronisation (B82).
 func TestTheReconciliationRunsUntilAPassMarksEveryStaleRow(t *testing.T) {
 	t.Parallel()
-	records := &passingRecords{passes: []reconcilePass{{err: errors.New("the database is away")}, {more: true}, {}}, ran: make(chan time.Time, 8)}
-	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
-		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
-		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
-	})
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { stopped <- hub.Run(ctx) }()
+	synctest.Test(t, func(t *testing.T) {
+		records := &passingRecords{passes: []reconcilePass{{err: errors.New("the database is away")}, {more: true}, {}}, ran: make(chan time.Time, 8)}
+		hub, err := service.NewAgentHub(&service.AgentHubOptions{
+			PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+			AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
+			Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan error, 1)
+		go func() { stopped <- hub.Run(ctx) }()
 
-	var ran []time.Time
-	for range 3 {
-		select {
-		case at := <-records.ran:
-			ran = append(ran, at)
-		case <-time.After(10 * time.Second):
-			require.FailNow(t, "a pass did not follow", "passes so far: %d", len(ran))
+		var ran []time.Time
+		for range 3 {
+			select {
+			case at := <-records.ran:
+				ran = append(ran, at)
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "a pass did not follow", "passes so far: %d", len(ran))
+			}
 		}
-	}
-	require.GreaterOrEqual(t, ran[1].Sub(ran[0]), 900*time.Millisecond, "a failed pass backs off")
-	select {
-	case <-records.ran:
-		require.FailNow(t, "a pass that marked every stale row is followed by none")
-	case <-time.After(200 * time.Millisecond):
-	}
-	cancel()
-	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
+		require.GreaterOrEqual(t, ran[1].Sub(ran[0]), 900*time.Millisecond, "a failed pass backs off")
+		select {
+		case <-records.ran:
+			require.FailNow(t, "a pass that marked every stale row is followed by none")
+		case <-time.After(time.Hour): // the bubble's: a pass still to come has run by then
+		}
+		cancel()
+		require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
+	})
 }
 
 // revocableKeys answer an active agent key until revoke.

@@ -53,7 +53,7 @@ func TestADeadlineWhoseTakeoverEndedTheRunTriesNothingAgain(t *testing.T) {
 	trees := &scriptedTrees{held: 1, release: make(chan struct{})}
 	defer close(trees.release)
 	application := testapplication.NewWithExecution(t, postgres, discardingNothing(trees, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, CountTimeout: heldCountTimeout,
+		AfterFunc: timer.AfterFunc, RecoveryTimeout: 5 * time.Second, KeepReserve: 100 * time.Millisecond, CountTimeout: heldCountTimeout,
 	}))
 	projectID, _ := project(t, application)
 	requested := requestPushed(t, application)

@@ -142,13 +142,13 @@ func TestARunCancelledBetweenTwoTriesIsNeverReleased(t *testing.T) {
 // tree than the run's record.
 type lateHeader struct {
 	*repository.RunRepository
+	clock *stepClock
 	reads atomic.Int32
 }
 
 func (r *lateHeader) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
 	if r.reads.Add(1) == 1 {
-		<-ctx.Done()
-		return model.PushedPack{}, ctx.Err()
+		return model.PushedPack{}, r.clock.hang(ctx)
 	}
 	pack, err := r.RunRepository.PushedPack(ctx, run)
 	pack.Tree = strings.Repeat("a", len(pack.Tree))
@@ -161,9 +161,10 @@ func TestARunIsHeldUntilTheHeaderOfItsPushIsRead(t *testing.T) {
 	t.Parallel()
 	kept, running := runningKept(t)
 	record := &lateHeader{RunRepository: kept.record}
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Remote: kept.application.Execution.Remote, Record: record, RunService: kept.application.Runs, ReplayBound: 2 * time.Second,
-	})
+	options := &service.CatchUpOptions{Record: record, RunService: kept.application.Runs}
+	record.clock = catchUpClock(t, options)
+	options.Remote = kept.application.Execution.Remote
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 	sent := service.WithheldAssignment(t, *running, caughtUp)
 
@@ -179,6 +180,7 @@ func TestARunIsHeldUntilTheHeaderOfItsPushIsRead(t *testing.T) {
 // the run it names can be read.
 type hangingWhole struct {
 	*git.Repositories
+	clock         *stepClock
 	healthy       uuid.UUID
 	healthyCommit string
 }
@@ -194,8 +196,7 @@ func (r hangingWhole) Whole(ctx context.Context, project uuid.UUID, object strin
 	if object == r.healthyCommit {
 		return r.Repositories.Whole(ctx, project, object)
 	}
-	<-ctx.Done()
-	return ctx.Err()
+	return r.clock.hang(ctx)
 }
 
 // A replay goes last whichever of its bounds ran out: older pushes whose look for another run's
@@ -216,10 +217,9 @@ func TestAHangingLookForAnotherRunsCommitStarvesNoReplay(t *testing.T) {
 	kept.caller.Write("main.go", "package main // independent\n")
 	healthy := kept.push(t, kept.snapshot(t, ""))
 	kept.loseRepository(t)
-	caughtUp, _ := steppedCatchUp(t, kept, &service.CatchUpOptions{
-		Remote:    hangingWhole{Repositories: kept.application.Execution.Remote, healthy: healthy.ID, healthyCommit: healthy.Commit},
-		PassBound: 4 * time.Second, ReplayBound: 2 * time.Second, ProofBound: time.Second,
-	})
+	options := &service.CatchUpOptions{}
+	options.Remote = hangingWhole{Repositories: kept.application.Execution.Remote, clock: catchUpClock(t, options), healthy: healthy.ID, healthyCommit: healthy.Commit}
+	caughtUp, _ := steppedCatchUp(t, kept, options)
 
 	require.Eventually(t, func() bool {
 		_ = caughtUp.Lead(t.Context())
@@ -238,7 +238,7 @@ func (r *countedListings) RunCommits(ctx context.Context, project uuid.UUID) (ma
 	defer r.live.Add(-1)
 	for seen := r.peak.Load(); live > seen && !r.peak.CompareAndSwap(seen, live); seen = r.peak.Load() {
 	}
-	time.Sleep(100 * time.Millisecond) // long enough for the others to meet it
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room for the others to meet it; a later one passes too
 	return r.Repositories.RunCommits(ctx, project)
 }
 
