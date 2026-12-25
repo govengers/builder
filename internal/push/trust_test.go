@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -45,4 +46,12 @@ func TestPushOutlastsAnUnverifiedCertificateAfterAVerifiedOne(t *testing.T) {
 	server.Stranger(2)
 	_, err = newPusher(t).Push(t.Context(), caller.root, taken, target)
 	require.NoError(t, err)
+
+	// a git that never comes to verify it is given up after the certificates' own bound
+	trust.Bound = 300 * time.Millisecond
+	server.Stranger(1 << 20)
+	started := time.Now()
+	_, err = newPusher(t).Push(t.Context(), caller.root, taken, target)
+	require.ErrorContains(t, err, "certificate")
+	require.Less(t, time.Since(started), 30*time.Second)
 }

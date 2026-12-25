@@ -42,8 +42,12 @@ that does not resolve or a certificate the CLI does not trust before the stream 
 certificate that does not verify is such a setting only until the command has once reached the
 server with one that did: after that it is waited out like a server that is away, as of a proxy
 that answers before it has loaded the server's certificate. Nothing is sent on such a connection,
-and what is verified stays the same. This holds for the follow, the reads, the request of a run and
-the push. The follow ends after 5 minutes without progress, whatever the server answered in them,
+and what is verified stays the same. It is waited out for a minute at most, counted from the first
+such failure with no other in between: a proxy loads its certificate within seconds, and a setting
+that stays wrong, as a git that does not trust what the CLI trusts, should not take the whole
+patience. This holds for the follow, the reads, the request of a run and the push. The push is git's
+own connection, with git's trust store: a certificate authority that only the CLI knows of (git
+does not read `SSL_CERT_FILE`) is named to git with `GIT_SSL_CAINFO`. The follow ends after 5 minutes without progress, whatever the server answered in them,
 and after 6 answered attempts without progress (the attempts without an answer are not counted).
 After a failure, a stream on which the server gives no sign of life is given up with those 5
 minutes too. Progress is a byte of the log, its end, or a stream that stayed open for 5 seconds;

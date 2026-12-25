@@ -39,6 +39,8 @@ type ride struct {
 	// searching hears once that the row goes on although it was to end, for at most recovery.
 	searching func(recovery time.Duration)
 	recovery  time.Duration
+	// doubt bounds the certificates that do not verify, which the patience would outlast longer.
+	doubt *netfail.Doubt
 }
 
 // connectGrace is how long an attempt without a connection goes on once its row was to end.
@@ -66,7 +68,8 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 			ending.mayHaveRun()
 		}
 		unanswered, again := r.classify(err)
-		if !again || attempts.Err() != nil {
+		unverified := netfail.Unverified(err)
+		if r.doubt.Over(unverified) || !again || attempts.Err() != nil {
 			return open, err
 		}
 		waits := ctx
@@ -75,7 +78,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 		}
 		if !told && ctx.Err() == nil && (unanswered || !r.quiet) {
 			told = true
-			r.lost(err, r.limits.WithDefaults().Patience)
+			r.lost(err, r.doubt.Patience(unverified, r.limits.WithDefaults().Patience))
 		}
 		failure := patience.Failure{Since: started, Unanswered: unanswered, Cause: err, Cut: spent, RetryAfter: current.asked}
 		if err = pauseAfter(waits, budget, failure); err != nil {
@@ -280,6 +283,7 @@ func (l logVerb) lookUp(ctx context.Context, runID string, read func(context.Con
 		lost:     func(cause error, patience time.Duration) { l.reporter.serverLost(runID, cause, patience) },
 		quiet:    true,
 		back:     l.reporter.serverAnswers,
+		doubt:    l.trust.Doubt(),
 	}.run(ctx, ctx, read)
 	return err
 }

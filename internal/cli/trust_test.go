@@ -22,17 +22,20 @@ import (
 func TestARunsRequestOutlastsAnUnverifiedCertificateAfterAVerifiedOne(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
-		name       string
-		reached    bool
-		strangers  int
-		patience   time.Duration
-		handshakes int
-		arrived    int32
-		failures   []string
+		name      string
+		reached   bool
+		strangers int
+		patience  time.Duration
+		// certificates is the trust's own bound, 0 for its default
+		certificates time.Duration
+		handshakes   int
+		arrived      int32
+		failures     []string
 	}{
 		{name: "after a verified answer", reached: true, strangers: 2, patience: patienceOfTests, handshakes: 3, arrived: 1},
 		{name: "first contact", strangers: 2, patience: patienceOfTests, handshakes: 1, failures: []string{"x509"}},
 		{name: "never right again", reached: true, strangers: 1 << 20, patience: 300 * time.Millisecond, failures: []string{"300ms", "x509"}},
+		{name: "wrong for good", reached: true, strangers: 1 << 20, patience: time.Hour, certificates: 200 * time.Millisecond, failures: []string{"x509"}},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -48,7 +51,7 @@ func TestARunsRequestOutlastsAnUnverifiedCertificateAfterAVerifiedOne(t *testing
 				_, _ = io.WriteString(writer, requestedRunJSON)
 			}))
 			apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
-				ServerURL: server.URL, APIKey: "key", Trust: &netfail.Trust{}, Patience: quick(testCase.patience),
+				ServerURL: server.URL, APIKey: "key", Trust: &netfail.Trust{Bound: testCase.certificates}, Patience: quick(testCase.patience),
 				Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: server.Roots()}},
 			})
 			require.NoError(t, err)

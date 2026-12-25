@@ -23,17 +23,20 @@ import (
 func TestFollowOutlastsAnUnverifiedCertificateAfterAVerifiedOne(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
-		name       string
-		verified   bool
-		strangers  int
-		bound      time.Duration
-		handshakes int
-		arrived    int32
-		failure    string
+		name      string
+		verified  bool
+		strangers int
+		bound     time.Duration
+		// certificates is the trust's own bound, 0 for its default
+		certificates time.Duration
+		handshakes   int
+		arrived      int32
+		failure      string
 	}{
 		{name: "verified before", verified: true, strangers: 2, handshakes: 3, arrived: 1},
 		{name: "first contact", strangers: 2, handshakes: 1, failure: "x509"},
 		{name: "never right again", verified: true, strangers: 1 << 20, bound: 300 * time.Millisecond, failure: "no progress from the server for 300ms at offset 0: connect to the log stream of run 1: tls: failed to verify certificate"},
+		{name: "wrong for good", verified: true, strangers: 1 << 20, certificates: 200 * time.Millisecond, failure: "connect to the log stream of run 1: tls: failed to verify certificate"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -50,7 +53,7 @@ func TestFollowOutlastsAnUnverifiedCertificateAfterAVerifiedOne(t *testing.T) {
 				_, _, _ = connection.ReadMessage() // until the follower has the end and goes
 			}))
 			server.Stranger(testCase.strangers)
-			trust := &netfail.Trust{}
+			trust := &netfail.Trust{Bound: testCase.certificates}
 			if testCase.verified {
 				trust.Verified()
 			}

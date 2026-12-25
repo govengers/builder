@@ -209,6 +209,7 @@ type Events struct {
 func (f *Follower) Follow(ctx context.Context, runID string, offset int64, output io.Writer, events Events) (End, error) {
 	session := session{budget: patience.New(f.options.Limits), patience: f.options.Patience, events: events}
 	followed := &target{run: runID, unit: f.options.Unit, output: output}
+	session.doubt = f.options.Trust.Doubt()
 	for attempt := 1; ; attempt++ {
 		life := life{silentUntil: session.budget.Deadline(), ponged: &session.ponged}
 		started := time.Now()
@@ -226,8 +227,10 @@ func (f *Follower) Follow(ctx context.Context, runID string, offset int64, outpu
 		if ctx.Err() != nil {
 			return End{}, ctx.Err()
 		}
-		// a name or certificate that never worked is a wrong setting, not a server that is away
-		if !resumable(err) || (!session.everOpened && f.options.Trust.Unhealable(err)) {
+		// a name or certificate that never worked is a wrong setting, not a server that is away,
+		// and so is a certificate that stays wrong
+		over := session.doubt.Over(netfail.Unverified(err))
+		if !resumable(err) || over || (!session.everOpened && f.options.Trust.Unhealable(err)) {
 			return End{}, err
 		}
 		progressed := life.delivered || life.held(f.options.MaximumBackoff, f.options.IdleTimeout, err)
@@ -258,6 +261,7 @@ type session struct {
 	everOpened bool // a connection of this follow has opened
 	lost       bool // the server gave no answer, and no connection opened since
 	ponged     bool // a ping of this follow was answered: the way carries both
+	doubt      *netfail.Doubt
 }
 
 func (s *session) opened(offset int64, attempt int) {
@@ -271,7 +275,7 @@ func (s *session) retry(ctx context.Context, failure patience.Failure) error {
 	if failure.Unanswered && !s.lost {
 		s.lost = true
 		if s.events.Lost != nil {
-			s.events.Lost(failure.Cause, s.patience)
+			s.events.Lost(failure.Cause, s.doubt.Patience(netfail.Unverified(failure.Cause), s.patience))
 		}
 	}
 	wait, err := s.budget.Next(failure)

@@ -181,7 +181,7 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 			unresolved = unresolved || open
 			return open
 		},
-		searching: request.Searching, recovery: c.recovery,
+		searching: request.Searching, recovery: c.recovery, doubt: c.trust.Doubt(),
 	}
 	if row.lost == nil {
 		row.lost = func(error, time.Duration) {}
