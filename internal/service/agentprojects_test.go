@@ -484,11 +484,11 @@ func unitRows(t *testing.T, setup unitsRunSetup) (rows int) {
 	return rows
 }
 
-// requireNoAssign reads the agent's frames for a second: none of them assigns.
+// requireNoAssign reads the agent's frames until noEventWait brings none: none of them assigns.
 func requireNoAssign(t *testing.T, agent *testapplication.FakeAgent) {
 	t.Helper()
 	for {
-		frame, err := agent.Next(time.Second)
+		frame, err := agent.Next(noEventWait) // no event says that no assign is still to come
 		if err != nil {
 			return
 		}

@@ -16,7 +16,8 @@ import (
 
 // A short real wait that shows something does not happen passes on a loaded host whatever the code
 // does: the forbidden thing comes after the look. So every time.Sleep and time.After of these tests
-// says why it is there, unless it is a bound of at least waitBound or runs in a synctest bubble,
+// says why it is there, and every wait of an agent for a frame (FakeAgent.Next) with a time written
+// out, unless it is a bound of at least waitBound or runs in a synctest bubble,
 // whose time passes only once every goroutine of the test waits.
 const (
 	waitBound  = 10 * time.Second
@@ -49,9 +50,11 @@ func f() {
 	<-time.After(time.Minute)
 	time.Sleep(time.Second) ` + waitReason + `the pace of a loop
 	synctest.Test(t, func(t *testing.T) { time.Sleep(time.Second) })
+	agent.Next(500 * time.Millisecond)
+	agent.Next(noEventWait)
 }`
 
-	require.Equal(t, []int{3, 4, 5}, unexplainedWaits(t, "x.go", []byte(source)))
+	require.Equal(t, []int{3, 4, 5, 10}, unexplainedWaits(t, "x.go", []byte(source)))
 }
 
 // unexplainedWaits are the lines of the source's waits that give no reason.
@@ -76,7 +79,9 @@ func unexplainedWaits(t *testing.T, name string, source []byte) []int {
 			}
 		case "time.Sleep":
 		default:
-			return true
+			if !shortNext(call) {
+				return true
+			}
 		}
 		if line := files.Position(call.Pos()).Line; !strings.Contains(lines[line-1], waitReason) {
 			found = append(found, line)
@@ -84,6 +89,16 @@ func unexplainedWaits(t *testing.T, name string, source []byte) []int {
 		return true
 	})
 	return found
+}
+
+// shortNext says whether the call is a Next that waits a constant time below waitBound.
+func shortNext(call *ast.CallExpr) bool {
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != "Next" || len(call.Args) != 1 {
+		return false
+	}
+	bound, known := constantDuration(call.Args[0])
+	return known && bound < waitBound
 }
 
 // called is the call's "package.function", empty for another kind of call.

@@ -93,7 +93,7 @@ func TestAShortLogSaysWhatIsMissingUntilItsAgentBringsIt(t *testing.T) {
 		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, LogBytes: int64(len(written)), Outcome: protocol.Outcome{Verdict: "green", ExitCode: new(0)},
 	})
 	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 100, Data: []byte(written[100:120])})
-	_, err = again.Next(500 * time.Millisecond)
+	_, err = again.Next(noEventWait) // no event says that no settled is still to come
 	require.Error(t, err, "no settled while 25 bytes are missing")
 	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 120, Data: []byte(written[120:])})
 	var settled protocol.Settled

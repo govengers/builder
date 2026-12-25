@@ -48,6 +48,8 @@ func TestSlotsTheSourceLeavesGoToTheQueuedRuns(t *testing.T) {
 	before := asked()
 	setup.agent.AwaitTaken()
 	require.Equal(t, before, asked(), "the source is not asked again for them")
+	time.Sleep(noEventWait) //nolint:forbidigo // no event says that no timer asks the source again
+	require.Equal(t, before, asked(), "nor later")
 	require.Zero(t, setup.application.Execution.Dispatcher.OffersInFlight())
 }
 

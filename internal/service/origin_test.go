@@ -170,14 +170,16 @@ func (h *originHarness) awaitStart(t *testing.T) uuid.UUID {
 	}
 }
 
-// requireNoStart requires that no fetch starts. It is asked in a synctest bubble, whose time passes
-// only once every goroutine of the test waits: a loaded host delays no start past it.
+// requireNoStart requires that no fetch starts. It is asked in a synctest bubble, outside which
+// synctest.Wait panics: the bubble's time passes only once every goroutine of the test waits, so a
+// loaded host delays no start past it.
 func (h *originHarness) requireNoStart(t *testing.T) {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case id := <-h.projects.started:
 		t.Fatalf("a fetch of %s started", id)
-	case <-time.After(time.Second): //nolint:forbidigo // the bubble's time, asked for by requireNoStart's callers
+	case <-time.After(time.Second): //nolint:forbidigo // the bubble's time: synctest.Wait above panics outside one
 	}
 }
 

@@ -383,51 +383,55 @@ func TestOnlyAProtectedBranchsMoveIsWalkedAndWithdrawn(t *testing.T) {
 }
 
 func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
-	locks := service.NewProjectLocks()
-	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), importing: make(chan struct{})}
-	listed := map[string]string{"main": "a"}
-	publication := publication(service.MirrorStepProtected, listed, listed)
-	publisher := newLockingPublisher(t, store, locks)
-	done := make(chan error, 1)
-	go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
+	synctest.Test(t, func(t *testing.T) {
+		locks := service.NewProjectLocks()
+		store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), importing: make(chan struct{})}
+		listed := map[string]string{"main": "a"}
+		publication := publication(service.MirrorStepProtected, listed, listed)
+		publisher := newLockingPublisher(t, store, locks)
+		done := make(chan error, 1)
+		go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
 
-	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room for the publication to reach its wait; a later one passes too
-	free := make(chan struct{})
-	go func() { mustLock(locks, publication.Project)(); close(free) }()
-	select {
-	case <-free:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the publication holds the project's lock while it waits for its hold")
-	}
+		synctest.Wait() // the publication waits
+		free := make(chan struct{})
+		go func() { mustLock(locks, publication.Project)(); close(free) }()
+		select {
+		case <-free:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the publication holds the project's lock while it waits for its hold")
+		}
 
-	unlock := mustLock(locks, publication.Project)
-	close(store.holdUntil)
-	testapplication.Receive(t, store.importing, testapplication.AwaitDeadline, "store.importing")
-	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room for the publication to reach its wait; a later one passes too
-	require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
-	unlock()
-	require.NoError(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"))
-	require.Equal(t, []string{"hold", "import", "transaction", "release"}, store.recorded())
+		unlock := mustLock(locks, publication.Project)
+		close(store.holdUntil)
+		testapplication.Receive(t, store.importing, testapplication.AwaitDeadline, "store.importing")
+		synctest.Wait() // the publication waits
+		require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
+		unlock()
+		require.NoError(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"))
+		require.Equal(t, []string{"hold", "import", "transaction", "release"}, store.recorded())
+	})
 }
 
 func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *testing.T) {
-	locks := service.NewProjectLocks()
-	store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
-	publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
-	ctx, cancel := context.WithCancel(t.Context())
-	unlock := mustLock(locks, publication.Project)
-	done := make(chan error, 1)
-	go func() {
-		_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
-		done <- err
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		locks := service.NewProjectLocks()
+		store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
+		publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		unlock := mustLock(locks, publication.Project)
+		done := make(chan error, 1)
+		go func() {
+			_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
+			done <- err
+		}()
 
-	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room for the publication to reach its wait; a later one passes too
-	cancel()
-	unlock()
+		synctest.Wait() // the publication waits
+		cancel()
+		unlock()
 
-	require.ErrorIs(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"), context.Canceled)
-	require.Empty(t, store.recorded())
+		require.ErrorIs(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"), context.Canceled)
+		require.Empty(t, store.recorded())
+	})
 }
 
 func TestAnUnprotectedBranchsDeletionWithdrawsNoTrust(t *testing.T) {

@@ -186,7 +186,7 @@ func TestNoLogIsAskedForAForeignReportAndAGapIsAskedForOnce(t *testing.T) {
 	var resend protocol.Resend
 	agent.Read(protocol.TypeResend, &resend)
 	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Assignment: assign.Assignment, Offset: 0}, resend, "the gap, not the foreign report")
-	data, err := agent.Next(700 * time.Millisecond)
+	data, err := agent.Next(noEventWait) // no event says that no frame is still to come
 	require.ErrorIs(t, err, testapplication.ErrNoFrame, "no second frame: %s", data)
 }
 
