@@ -440,6 +440,69 @@ func TestClosingASessionEndsItsRequests(t *testing.T) {
 	}
 }
 
+// A git that ends for a fault of its own host is closed at once, and the relay may not have seen
+// it hang up yet: what the close then cuts is not the origin's failure. One that the origin itself
+// brought is, also where the relay sees it only after the close.
+func TestWhatTheCloseCutIsNotTheOriginsFailure(t *testing.T) {
+	// late answers only once the close has cancelled the request
+	late := func(request *http.Request, answered chan<- struct{}, err error) error {
+		close(answered)
+		<-request.Context().Done()
+		return err
+	}
+	for name, test := range map[string]struct {
+		upstream func(request *http.Request, asked chan<- struct{}) (*http.Response, error)
+		recorded error
+	}{
+		"before the head": {upstream: func(request *http.Request, asked chan<- struct{}) (*http.Response, error) {
+			return nil, late(request, asked, context.Canceled)
+		}},
+		"in the answer": {upstream: func(request *http.Request, asked chan<- struct{}) (*http.Response, error) {
+			return advertisement(request, func([]byte) (int, error) { return 0, late(request, asked, context.Canceled) }), nil
+		}},
+		"the origin had gone": {recorded: io.ErrUnexpectedEOF, upstream: func(request *http.Request, asked chan<- struct{}) (*http.Response, error) {
+			return advertisement(request, func([]byte) (int, error) { return 0, late(request, asked, io.ErrUnexpectedEOF) }), nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked := make(chan struct{})
+			upstream := upstreamFunc(func(request *http.Request) (*http.Response, error) { return test.upstream(request, asked) })
+			address, err := url.Parse("http://example.com/project.git")
+			require.NoError(t, err)
+			session := open(t, newRelay(t, &origin.Options{Upstream: upstream}), origin.Target{URL: address})
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, session.URL()+"info/refs?service=git-upload-pack", nil)
+			require.NoError(t, err)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, response.Body)
+					_ = response.Body.Close()
+				}
+			}()
+			<-asked
+
+			failed := session.Close()
+
+			<-done
+			if test.recorded == nil {
+				require.NoError(t, failed)
+				return
+			}
+			require.ErrorIs(t, failed, test.recorded)
+		})
+	}
+}
+
+// advertisement is an origin's answer to info/refs whose bytes read brings.
+func advertisement(request *http.Request, read readerFunc) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK, Request: request, Body: io.NopCloser(read),
+		Header: http.Header{"Content-Type": {"application/x-git-upload-pack-advertisement"}},
+	}
+}
+
 func TestNewRelayNeedsAnUpstream(t *testing.T) {
 	_, err := origin.NewRelay(&origin.Options{})
 	require.Error(t, err)

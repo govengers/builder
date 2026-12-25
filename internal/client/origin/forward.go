@@ -117,10 +117,13 @@ func (s *Session) forward(writer http.ResponseWriter, request *http.Request, rou
 var errWriteToGit = errors.New("origin: write to git")
 
 // failUnlessHungUp records a request's failure as the session's, but not one that followed from
-// git hanging up: its end of the answer closed, or its request gone while the session was open.
-// Git ends for reasons of its own host, a full disk among them, and the origin is not at fault.
+// git hanging up: its end of the answer closed, its request gone while the session was open, or
+// the request cancelled by Close. Git ends for reasons of its own host, a full disk among them,
+// and the origin is not at fault. Its caller closes the session as soon as git has ended, maybe
+// before the hang-up reached the request's context.
 func (s *Session) failUnlessHungUp(request *http.Request, err error) {
-	if errors.Is(err, errWriteToGit) || request.Context().Err() != nil && s.ended() == nil {
+	cutByClose := s.closed.Load() && errors.Is(err, context.Canceled)
+	if errors.Is(err, errWriteToGit) || cutByClose || request.Context().Err() != nil && s.ended() == nil {
 		return
 	}
 	s.fail(err)

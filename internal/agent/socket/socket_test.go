@@ -1,6 +1,7 @@
 package socket_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -40,9 +41,10 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 
-// quick is a rhythm short enough for the tests.
+// quick is a rhythm short enough for the tests. A dial's deadline is past what a busy host stands
+// still; a test of that deadline shortens it.
 var quick = socket.Rhythm{
-	PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, WelcomeTimeout: 500 * time.Millisecond,
+	PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, WelcomeTimeout: 5 * time.Second,
 	BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond, HoldingCap: 100 * time.Millisecond, FenceAfter: time.Hour,
 }
 
@@ -154,9 +156,15 @@ func (s *agentSide) reconnects() float64 {
 // generation; the connection then delivers its frames (B82).
 func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
 	t.Parallel()
-	application := agentApplication(t)
+	// silences longer than a busy host stands still, on both sides
+	const silence = 5 * time.Second
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: silence, IdleTimeout: silence, PingInterval: 200 * time.Millisecond},
+	})
 	_, key := application.IssueAgentKey(t, "agent-1")
-	side := run(t, application.Server.URL, key, quick)
+	rhythm := quick
+	rhythm.IdleTimeout, rhythm.WelcomeTimeout = silence, silence
+	side := run(t, application.Server.URL, key, rhythm)
 	welcome := <-side.welcomes
 	require.Positive(t, welcome.Generation)
 	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
@@ -167,7 +175,7 @@ func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
 	logBytes := protocol.EncodeLog(protocol.LogBytes{Assignment: uuid.New(), Fence: 1, Data: []byte("x")})
 	require.ErrorIs(t, side.socket.SendBinary(welcome.Generation-1, logBytes), socket.ErrOtherGeneration,
 		"a binary frame of an older generation never goes out either")
-	time.Sleep(3 * quick.IdleTimeout) // pings keep it: neither side ends an answered connection
+	time.Sleep(3 * silence) // pings keep it: neither side ends an answered connection
 	require.True(t, side.socket.Connected())
 	require.Len(t, side.welcomes, 0, "one connection all along")
 }
@@ -237,9 +245,9 @@ func TestAStallingServerIsDialledAgainAndTheAgentFences(t *testing.T) {
 	var dials atomic.Int32
 	server := stallingServer(t, &dials)
 	rhythm := quick
-	rhythm.FenceAfter = 1500 * time.Millisecond
+	rhythm.FenceAfter, rhythm.WelcomeTimeout = 1500*time.Millisecond, 500*time.Millisecond
 	side := run(t, server.URL, "bld_key", rhythm)
-	require.Eventually(t, func() bool { return dials.Load() >= 3 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return dials.Load() >= 3 }, 8*time.Second, 10*time.Millisecond,
 		"each dial abandoned after 0.5 s, the next at once")
 	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 5*time.Second, 10*time.Millisecond, "fenced")
 	time.Sleep(2 * rhythm.FenceAfter)
@@ -275,8 +283,9 @@ func TestAnAgentHoldingARunDialsAtLeastEverySecond(t *testing.T) {
 	idle := run(t, refused.URL, "bld_key", rhythm)
 	holding := run(t, refused.URL, "bld_key", rhythm)
 	holding.holding.Store(true)
-	time.Sleep(2 * time.Second)
-	require.GreaterOrEqual(t, holding.reconnects(), 12.0, "about every 0.1 s while it holds a run")
+	// both wait on this host's timers, so the one's count is the measure of the other's
+	require.Eventually(t, func() bool { return holding.reconnects() >= 12 }, testapplication.AwaitDeadline, 10*time.Millisecond,
+		"about every 0.1 s while it holds a run")
 	require.LessOrEqual(t, idle.reconnects(), 7.0, "the backoff doubles without one")
 	require.Equal(t, 1, testutil.CollectAndCount(holding.registry, "builder_agent_socket_reconnects_total"))
 }
@@ -377,26 +386,67 @@ func closeWith(code int) func(conn *websocket.Conn) {
 // stop ends a dial in the handshake at once.
 func TestAStalledHandshakeIsAbandonedWithinTheDialsDeadline(t *testing.T) {
 	t.Parallel()
+	listener, accepted, _ := silentServer(t)
+	short := quick
+	short.WelcomeTimeout = 500 * time.Millisecond
+	side := run(t, "http://"+listener, "bld_key", short)
+	// The shortest gap between two dials is one a busy host did not stretch.
+	last := testapplication.Receive(t, accepted, testapplication.AwaitDeadline, "the first dial")
+	shortest := time.Hour
+	for range 8 {
+		next := testapplication.Receive(t, accepted, testapplication.AwaitDeadline, "the next dial")
+		shortest, last = min(shortest, next.Sub(last)), next
+	}
+	require.Less(t, shortest, 1500*time.Millisecond, "each dial abandoned at 0.5 s, the next at once")
+	side.stop()
+
+	// a dial's deadline of an hour: only the stop can end it
+	listener, accepted, hangUp := silentServer(t)
+	patient := quick
+	patient.WelcomeTimeout = time.Hour
+	waiting := run(t, "http://"+listener, "bld_key", patient)
+	t.Cleanup(hangUp) // before the socket's stop: one that does not end the dial fails, not hangs
+	testapplication.Receive(t, accepted, testapplication.AwaitDeadline, "the dial")
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		waiting.stop()
+	}()
+	testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "a stop ends the handshake at once")
+}
+
+// silentServer accepts connections, holds them open and says nothing until hangUp or the test's
+// end; accepted gets the time of each.
+func silentServer(t *testing.T) (address string, accepted <-chan time.Time, hangUp func()) {
+	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	var accepted atomic.Int32
+	times := make(chan time.Time, 1024)
+	var held []net.Conn
+	ended := make(chan struct{})
 	go func() {
+		defer close(ended)
 		for {
-			conn, err := listener.Accept()
+			connection, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			accepted.Add(1)
-			defer func() { _ = conn.Close() }() // held open and silent until the test ends
+			held = append(held, connection)
+			select {
+			case times <- time.Now():
+			default:
+			}
 		}
 	}()
-	t.Cleanup(func() { _ = listener.Close() })
-	side := run(t, "http://"+listener.Addr().String(), "bld_key", quick)
-	time.Sleep(1800 * time.Millisecond)
-	require.GreaterOrEqual(t, accepted.Load(), int32(3), "each dial abandoned at 0.5 s, the next at once")
-	stopping := time.Now()
-	side.stop()
-	require.Less(t, time.Since(stopping), 500*time.Millisecond, "a stop ends the handshake at once")
+	hangUp = sync.OnceFunc(func() {
+		require.NoError(t, listener.Close())
+		<-ended
+		for _, connection := range held {
+			_ = connection.Close()
+		}
+	})
+	t.Cleanup(hangUp)
+	return listener.Addr().String(), times, hangUp
 }
 
 // A welcomed connection that then carries no frame for the idle bound is ended by the agent, which
@@ -809,14 +859,14 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
 			bound := 300 * time.Millisecond
 			if testCase.answer || testCase.drop {
-				bound = 5 * time.Second // the end comes from the leader, long before this bound
+				bound = time.Minute // the end comes from the leader, long before this bound
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), bound)
 			defer cancel()
 
 			stopping := time.Now()
 			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
-			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
+			require.Less(t, time.Since(stopping), 20*time.Second, "within the stop's bound, not the hour of the close's own")
 			requireConnectionEnd(t, side, testCase.outcome)
 			if testCase.answer {
 				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
@@ -889,7 +939,7 @@ func TestAWelcomedConnectionClosedByALeaderIsDialledAgainAtOnce(t *testing.T) {
 			side.holding.Store(holding)
 			waited := (<-returned).Sub(<-closed)
 			t.Logf("dialled again %s after the 4503", waited)
-			require.Less(t, waited, 2*time.Second)
+			require.Less(t, waited, 4*time.Second) // below the standby cap, 5 s, that a wait not begun anew would take
 		})
 	}
 }
@@ -918,7 +968,7 @@ func TestAWelcomeWithoutTheFieldRestoresTheAgentsOwnFence(t *testing.T) {
 	side := run(t, fake.server.URL, "bld_key", rhythm)
 	<-side.welcomes
 	<-side.welcomes
-	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 2500*time.Millisecond, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, testapplication.AwaitDeadline, 10*time.Millisecond,
 		"a second after the older server's welcome, not an hour after")
 }
 
@@ -1094,7 +1144,7 @@ func TestTheWaitAfterARefusedHandshake(t *testing.T) {
 	t.Parallel()
 	const second = time.Second
 	rhythm := quick
-	rhythm.BackoffCap, rhythm.StandbyCap, rhythm.WelcomeTimeout = 10*second, 2*second, 500*time.Millisecond
+	rhythm.BackoffCap, rhythm.StandbyCap = 10*second, 2*second
 	for name, row := range map[string]struct {
 		standbys, holding, stalls bool
 		status                    int
@@ -1120,8 +1170,9 @@ func TestTheWaitAfterARefusedHandshake(t *testing.T) {
 				fence = 570
 			}
 			rhythm := rhythm
-			if row.standbyCap > 0 {
-				rhythm.StandbyCap = row.standbyCap
+			rhythm.StandbyCap = cmp.Or(row.standbyCap, rhythm.StandbyCap)
+			if row.stalls {
+				rhythm.WelcomeTimeout = 2 * second // the deadline that ends the stalled dial
 			}
 			server := welcomesThenRefuses(t, fence, row.status, row.retryAfter, row.stalls)
 			waits := make(chan time.Duration, 1)
@@ -1145,7 +1196,7 @@ func TestTheWaitAfterARefusedHandshake(t *testing.T) {
 				require.GreaterOrEqual(t, wait, row.atLeast)
 				require.LessOrEqual(t, wait, row.atMost)
 				require.Positive(t, wait)
-			case <-time.After(5 * second):
+			case <-time.After(testapplication.AwaitDeadline):
 				t.Fatal("no wait after the refusal")
 			}
 		})

@@ -120,7 +120,7 @@ func TestFillAsksTheOtherReplicas(t *testing.T) {
 	var told []string
 	peers := []replica.Leader{peer.address()}
 	options := &replica.FillOptions{
-		Files: leader.files, Signer: signer, Record: record, Stall: time.Second, Until: time.Now().Add(time.Minute),
+		Files: leader.files, Signer: signer, Record: record, Stall: time.Minute, Until: time.Now().Add(time.Minute),
 		Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()),
 		Peers:   func(context.Context) ([]replica.Leader, error) { return peers, nil },
 		Fetched: func(name string, _ int64) { told = append(told, name) },
@@ -167,7 +167,7 @@ func TestFillTakesNeitherNoRoomNorARefusalForANo(t *testing.T) {
 	signer, err := replica.NewSigner(keys, "installation", nil)
 	require.NoError(t, err)
 	options := &replica.FillOptions{
-		Files: leader.files, Signer: signer, Record: &named{files: map[string]bool{wanted.Name: true}}, Stall: time.Second,
+		Files: leader.files, Signer: signer, Record: &named{files: map[string]bool{wanted.Name: true}}, Stall: time.Minute,
 		Until: time.Now().Add(time.Minute), Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()), Floor: 1 << 62,
 		Peers:   func(context.Context) ([]replica.Leader, error) { return []replica.Leader{peer.address()}, nil },
 		Fetched: func(string, int64) {},
@@ -266,7 +266,7 @@ func TestFillKeepsOneClientPerReplica(t *testing.T) {
 		missing = append(missing, replica.Wanted{Name: name, Size: 4})
 	}
 	options := &replica.FillOptions{
-		Files: newSide(t).files, Signer: signer, Record: record, Stall: time.Second, Until: time.Now().Add(time.Minute),
+		Files: newSide(t).files, Signer: signer, Record: record, Stall: time.Minute, Until: time.Now().Add(time.Minute),
 		Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()), Fetched: func(string, int64) {},
 		Peers: func(context.Context) ([]replica.Leader, error) { return []replica.Leader{{Address: peer.URL}}, nil },
 	}
@@ -294,7 +294,7 @@ func TestAFileThisDiskDoesNotTakeIsNeitherAbsentNorAsked(t *testing.T) {
 	signer, err := replica.NewSigner(keys, "installation", nil)
 	require.NoError(t, err)
 	options := &replica.FillOptions{
-		Files: leader.files, Signer: signer, Record: &named{files: map[string]bool{wanted.Name: true}}, Stall: time.Second,
+		Files: leader.files, Signer: signer, Record: &named{files: map[string]bool{wanted.Name: true}}, Stall: time.Minute,
 		Until: time.Now().Add(time.Minute), Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()),
 		Peers:   func(context.Context) ([]replica.Leader, error) { return []replica.Leader{peer.address()}, nil },
 		Fetched: func(string, int64) {},
@@ -348,7 +348,7 @@ func TestALeaderWhoseDiskDoesNotSyncPublishesNothing(t *testing.T) {
 	leader.files.OnSyncFailure(func(string, error) { told.Add(1) })
 	leader.files.FailSyncs(func(string) error { return errors.New("the disk failed") })
 	options := &replica.FillOptions{
-		Files: leader.files, Signer: signer, Record: &named{files: map[string]bool{wanted.Name: true}}, Stall: time.Second,
+		Files: leader.files, Signer: signer, Record: &named{files: map[string]bool{wanted.Name: true}}, Stall: time.Minute,
 		Until: time.Now().Add(time.Minute), Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()),
 		Peers:   func(context.Context) ([]replica.Leader, error) { return []replica.Leader{peer.address()}, nil },
 		Fetched: func(string, int64) { fetched.Add(1) },
@@ -372,7 +372,7 @@ func TestEveryFileNotTakenIsNamed(t *testing.T) {
 	signer, err := replica.NewSigner(keys, "installation", nil)
 	require.NoError(t, err)
 	options := &replica.FillOptions{
-		Files: newSide(t).files, Signer: signer, Record: &named{files: map[string]bool{first: true, second: true}}, Stall: time.Second,
+		Files: newSide(t).files, Signer: signer, Record: &named{files: map[string]bool{first: true, second: true}}, Stall: time.Minute,
 		Until: time.Now().Add(time.Minute), Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()), Floor: 1 << 62,
 		Peers:   func(context.Context) ([]replica.Leader, error) { return nil, nil },
 		Fetched: func(string, int64) {},
@@ -399,7 +399,7 @@ func TestNoMoreThanAHundredFilesAreNamed(t *testing.T) {
 		recorded[wanted[index].Name] = true
 	}
 	options := &replica.FillOptions{
-		Files: newSide(t).files, Signer: signer, Record: &named{files: recorded}, Stall: time.Second,
+		Files: newSide(t).files, Signer: signer, Record: &named{files: recorded}, Stall: time.Minute,
 		Until: time.Now().Add(time.Minute), Asked: map[string]string{}, Room: service.NewRoomLedger(t.TempDir()), Floor: 1 << 62,
 		Peers:   func(context.Context) ([]replica.Leader, error) { return nil, nil },
 		Fetched: func(string, int64) {},

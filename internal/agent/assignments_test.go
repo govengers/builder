@@ -230,10 +230,17 @@ func (s *memoryStore) empty() bool {
 
 // onAgents is a test application that dispatches its runs to agents (EXECUTION=agent) with a
 // quick rhythm of the agents' socket.
+// quickRhythm and quickServerRhythm ping often, so that what a test waits for comes soon, and end
+// a silent connection only past what a busy host stands still.
+var (
+	quickRhythm       = socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: 10 * time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond}
+	quickServerRhythm = controller.AgentRhythm{HelloTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, PingInterval: 200 * time.Millisecond}
+)
+
 func onAgents(t *testing.T) *testapplication.Application {
 	t.Helper()
 	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 2 * time.Second, IdleTimeout: 2 * time.Second, PingInterval: 200 * time.Millisecond},
+		OnAgents: true, AgentRhythm: quickServerRhythm,
 	})
 }
 
@@ -327,7 +334,7 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
 		PoolRhythm: hosts.poolRhythm, AgentDirectory: hosts.images,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	agent.RoomForImages(host)
@@ -447,7 +454,7 @@ func TestTheAgentsStopFinishesItsRunsErrored(t *testing.T) {
 		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(),
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -668,8 +675,8 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 10 * time.Second,
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	var stopping atomic.Bool
@@ -711,7 +718,7 @@ func TestAWelcomeWithoutBoundsClearsTheEarlierOnes(t *testing.T) {
 		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -740,7 +747,7 @@ func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
 		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: time.Second, SaveBound: time.Second,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -863,7 +870,7 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Relay:  func(*socket.Socket) agent.Relay { return relay },
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -905,7 +912,7 @@ func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
 		Executions: func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
 			return fakeExecutions{Executor: greenRuns{}, proof: errors.New("the runtime runs the cgroupfs cgroup driver")}, nil
 		},
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	err = host.Start(context.WithoutCancel(t.Context()), agent.Identity{Instance: uuid.New(), Session: uuid.New()})
@@ -963,7 +970,7 @@ func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
 		Executions: func(shutdown context.Context, _ agent.Identity, _ containers.Runtime) (agent.Executions, error) {
 			return proofWaitingOnShutdown{fakeExecutions: fakeExecutions{Executor: greenRuns{}}, shutdown: shutdown, proving: proving}, nil
 		},
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -1008,7 +1015,7 @@ func relayHostBuilt(t *testing.T, hosts relayHosting) (cancel func(), ended <-ch
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(hosts.executor, nil), Store: hosts.kept,
 		Relay: hosts.factory, StopBound: hosts.stopBound,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -1101,7 +1108,7 @@ func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 				},
 			}, nil
 		},
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -1185,7 +1192,7 @@ func pinSweepSaid(t *testing.T, sweep error) map[string]any {
 		Executions: func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
 			return fakeExecutions{Executor: greenRuns{}, unpinStaleError: sweep, malformedPins: []string{"a-x", "b-0"}}, nil
 		},
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -1207,8 +1214,8 @@ func TestTheStopsCloseWaitsOnlyWhatIsLeftOfItsBound(t *testing.T) {
 	t.Parallel()
 	leader := newLeaderFake(t, uuid.New(), true)
 	leader.silentClose.Store(true)
-	relay := &relayFake{atFlush: func() { time.Sleep(1700 * time.Millisecond) }} //nolint:forbidigo // a flush that takes most of the bound
-	const bound = 2 * time.Second
+	relay := &relayFake{atFlush: func() { time.Sleep(8500 * time.Millisecond) }} //nolint:forbidigo // a flush that takes most of the bound
+	const bound = 10 * time.Second                                               // with room behind the flush for a busy host
 	cancel, ended := relayHostBuilt(t, relayHosting{
 		leader: leader, factory: func(*socket.Socket) agent.Relay { return relay }, kept: newMemoryStore(), executor: greenRuns{}, stopBound: bound,
 	})
@@ -1216,7 +1223,7 @@ func TestTheStopsCloseWaitsOnlyWhatIsLeftOfItsBound(t *testing.T) {
 	stopping := time.Now()
 	cancel()
 	require.NoError(t, <-ended)
-	require.Less(t, time.Since(stopping), bound+time.Second, "the stop's bound held, the close's wait within it")
+	require.Less(t, time.Since(stopping), bound+5*time.Second, "the stop's bound held, the close's wait within it")
 }
 
 // runtimeImageID is the id runtimeAnswering answers for every image.

@@ -124,9 +124,9 @@ func startPrepared(t *testing.T, data string, ready func() error, prepare func(*
 // get answers the status and body of GET route on the agent's internal listener.
 func (s *started) get(t *testing.T, route string) (int, string) {
 	t.Helper()
-	// Bounded below the shortest Eventually that looks with it (5 s): a look cut by its bound
+	// Bounded below the shortest Eventually that looks with it (liveness): a look cut by its bound
 	// answers (0, ""), a look again, and never outlives the wait.
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+s.address+route, http.NoBody)
 	require.NoError(t, err)
@@ -167,7 +167,7 @@ func TestTheAgentServesItsMetricsHealthAndReadiness(t *testing.T) {
 	readiness = nil
 	mutex.Unlock()
 	require.Eventually(t, func() bool { status, _ := running.get(t, health.ReadinessRoute); return status == http.StatusOK },
-		5*time.Second, 50*time.Millisecond, "ready once its checks pass (a result is kept for a second)")
+		liveness, 50*time.Millisecond, "ready once its checks pass (a result is kept for a second)")
 	require.NoError(t, running.stop())
 }
 
