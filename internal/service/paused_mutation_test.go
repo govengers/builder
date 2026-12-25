@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,15 +25,15 @@ func TestAMutationThatWaitsForASilentDatabaseAnswers503(t *testing.T) {
 	observer := connect(t, url)
 	proxy := testapplication.NewSwallowingProxy(t)
 	resumes := make(gate)
-	armed := true
+	var armed atomic.Bool // read by every session's goroutine
+	armed.Store(true)
 	writing := make(chan string, 1)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, WrapDial: proxy.Redirect,
 		Execution: testapplication.ExecutionOptions{Idle: true},
 		BeforeStatement: func(connection *pgx.Conn, statement string) {
 			// only the test's one request inserts a project
-			if armed && strings.Contains(statement, "INSERT INTO projects") {
-				armed = false
+			if strings.Contains(statement, "INSERT INTO projects") && armed.CompareAndSwap(true, false) {
 				proxy.Swallow()
 				writing <- connection.PgConn().Conn().LocalAddr().String()
 			}
