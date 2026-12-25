@@ -684,6 +684,8 @@ func (l *Leader) lose(cause string, err error) {
 		l.mutex.Unlock()
 		return
 	}
+	// when the pause began, which the event says: it is written later, and read later still
+	began := time.Now()
 	l.withdrawLocked()
 	if l.state == StateLeading {
 		l.becomeLocked(StatePaused) // writers await the resume from now on; Run pauses the rest
@@ -695,6 +697,7 @@ func (l *Leader) lose(cause string, err error) {
 	}
 	we := wideevent.Begin(l.options.Emitter, "leadership.lost")
 	we.String("leadership.cause", cause).Int64("leadership.epoch", l.Epoch()).Bool("degraded", true)
+	we.String("leadership.lost_at", began.UTC().Format(time.RFC3339Nano))
 	we.Err("leadership.error", err).Success()
 	we.Emit()
 }
