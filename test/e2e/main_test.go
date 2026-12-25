@@ -22,18 +22,22 @@ import (
 	"time"
 
 	"github.com/govengers/livewire/client"
-	"github.com/govengers/postgrestest"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/govengers/builder/internal/testdatabase"
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // adminKey is the bootstrap admin key every server of the suite starts with.
 const adminKey = "e2e-admin-key-0123456789abcdefghijklmnopq"
 
-// postgres gives every test an empty database of its own; the server migrates it.
-var postgres = postgrestest.New(&postgrestest.Options{})
+// postgres gives every test a database of its own, copied from a template that is migrated once;
+// emptyDatabases are for the cases whose server migrates from nothing.
+var (
+	postgres       = testdatabase.NewServer()
+	emptyDatabases = postgres.WithTemplate(nil)
+)
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(postgres.Main(m))

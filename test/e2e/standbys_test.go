@@ -208,7 +208,7 @@ func (p *cutProxy) forward(source, destination net.Conn) {
 // installation's one id (B160).
 func TestServersStartedAtOnceOnAnEmptyDatabaseTakeOneInstallation(t *testing.T) {
 	t.Parallel()
-	empty := postgres.Database(t)
+	empty := emptyDatabases.Database(t)
 	reached := make([]func() *builder, 5)
 	for index := range reached {
 		reached[index] = spawn(t, launch{database: empty + replicating, data: t.TempDir(), until: "startup.listen", environment: standbys})

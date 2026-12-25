@@ -35,7 +35,7 @@ const beforeAssignmentsEnded = `
 // statement deadlocks the build.
 func TestTakeoverSparesTheLeadersMigration(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := emptyDatabases.Database(t) + replicating // every migration, from nothing
 	before := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	before.stop(t)
 	execute(t, database, beforeAssignmentsEnded)
