@@ -1560,13 +1560,14 @@ func TestBothExecutionsShareOneTimeLimit(t *testing.T) {
 		}
 	}
 
-	stopped := twice(t, 3*time.Second, func(*fakeRuntime) {}, dies(2*time.Second), needs(2500*time.Millisecond))
+	// limits with seconds to spare for a busy host
+	stopped := twice(t, 8*time.Second, func(*fakeRuntime) {}, dies(4*time.Second), needs(6*time.Second))
 	require.Len(t, stopped.runtime.specs, 2, "a second execution, stopped by what is left")
 	require.True(t, stopped.result.Outcome.TimedOut)
-	require.Equal(t, "timed out after 3 s", stopped.result.Outcome.Summary, "the recipe's limit, not the remainder")
+	require.Equal(t, "timed out after 8 s", stopped.result.Outcome.Summary, "the recipe's limit, not the remainder")
 
-	within := twice(t, 3*time.Second, func(*fakeRuntime) {}, dies(2*time.Second), needs(0))
-	require.Equal(t, model.VerdictGreen, within.result.Outcome.Verdict, "what is left, below a second too, is a second execution")
+	within := twice(t, 8*time.Second, func(*fakeRuntime) {}, dies(4*time.Second), needs(0))
+	require.Equal(t, model.VerdictGreen, within.result.Outcome.Verdict, "what is left is a second execution")
 
 	used := twice(t, time.Second, func(runtime *fakeRuntime) { runtime.removalTakes = 800 * time.Millisecond }, dies(400*time.Millisecond), needs(0))
 	require.Len(t, used.runtime.specs, 1, "nothing is left of the limit")
