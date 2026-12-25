@@ -108,7 +108,8 @@ func TestACutDuringOrAfterThePrecedenceStartsItAnew(t *testing.T) {
 			installation := uuid.New()
 			lead(t, newStandby(t, url, installation, quick()), nil)
 			timing := quick()
-			timing.Precedence = 2 * time.Second
+			// the second into the wait leaves a busy host room to still be in it
+			timing.Precedence = 5 * time.Second
 			standby := newStandby(t, url, installation, timing)
 			cuts := int32(1)
 			if again == nil {

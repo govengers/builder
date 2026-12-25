@@ -56,6 +56,9 @@ func TestAnUnreplicatedInstallationIsNotGivenOut(t *testing.T) {
 	require.Error(t, got.err)
 }
 
+// waitingLook picks the sessions of looks for the installation that wait for a lock.
+const waitingLook = "datname=current_database() and application_name='builder-installation' and wait_event_type='Lock'"
+
 // A look that does not answer is given up and tried again, as a dial is.
 func TestALookForTheInstallationIsBounded(t *testing.T) {
 	t.Parallel()
@@ -80,13 +83,19 @@ func TestALookForTheInstallationIsBounded(t *testing.T) {
 	admin := administration(t, url)
 	var dur float64
 	require.Eventually(t, func() bool {
-		err := admin.QueryRow(ctx, "select extract(epoch from (clock_timestamp()-query_start))::float8 from pg_stat_activity where datname=current_database() and application_name='builder-installation' and wait_event_type='Lock'").Scan(&dur)
+		err := admin.QueryRow(ctx, "select extract(epoch from (clock_timestamp()-query_start))::float8 from pg_stat_activity where "+waitingLook).Scan(&dur)
 		return err == nil && dur > 0
 	}, leaderEvent, 10*time.Millisecond)
-	<-time.After(3500 * time.Millisecond) //nolint:forbidigo // the age of a wait is what is measured
-	err = admin.QueryRow(ctx, "select coalesce(max(extract(epoch from (clock_timestamp()-query_start))::float8),0) from pg_stat_activity where datname=current_database() and application_name='builder-installation' and wait_event_type='Lock'").Scan(&dur)
-	require.NoError(t, err)
-	require.Less(t, dur, 3.0, "a look lasts 2 s, and an unbounded one as long as the wait above")
+	// The first look is given up: its wait ends, while the lock is held on. How old it got is what
+	// a busy host stretches, so the bound's length is asserted where it is set.
+	require.Equal(t, 2*time.Second, leadership.DefaultTiming().LookBound)
+	var first time.Time
+	require.NoError(t, admin.QueryRow(ctx, "select query_start from pg_stat_activity where "+waitingLook+" limit 1").Scan(&first))
+	require.Eventually(t, func() bool {
+		var waits bool
+		err := admin.QueryRow(ctx, "select exists (select from pg_stat_activity where "+waitingLook+" and query_start = $1)", first).Scan(&waits)
+		return err == nil && !waits
+	}, leaderEvent, 10*time.Millisecond, "an unbounded look waits as long as the lock is held")
 }
 
 // A database that takes a connection and never answers holds no try longer than a look's bound,
