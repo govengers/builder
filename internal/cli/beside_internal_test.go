@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +21,9 @@ type sending struct {
 }
 
 func TestARequestBesideAnother(t *testing.T) {
-	away, refused, limited := errors.New("away"), errors.New("refused"), errors.New("limited, final for this request")
+	away := errors.New("away")
+	refusal := func(status int) error { return &client.Error{Status: status} }
+	refused, limited, broken := refusal(http.StatusConflict), refusal(http.StatusTooManyRequests), refusal(http.StatusInternalServerError)
 	testCases := []struct {
 		name          string
 		first, second sending
@@ -40,13 +44,15 @@ func TestARequestBesideAnother(t *testing.T) {
 		{name: "outlasts the second one's failure", first: sending{after: 9 * time.Second}, second: sending{after: time.Second, err: limited}, took: 9 * time.Second, requests: 2, answered: "first"},
 		{name: "ends with the first one's final refusal", first: sending{after: 7 * time.Second, err: refused}, took: 7 * time.Second, requests: 2, failure: refused},
 		{name: "keeps the first one's failure", first: sending{after: 9 * time.Second, err: away}, second: sending{after: time.Second, err: away}, took: 9 * time.Second, requests: 2, failure: away},
-		{name: "keeps the refusal only the second one heard", first: sending{after: 9 * time.Second, err: away}, second: sending{after: time.Second, err: refused}, took: 9 * time.Second, requests: 2, failure: refused},
-		{name: "keeps the refusal the second one hears last", first: sending{after: 6 * time.Second, err: away}, second: sending{after: 3 * time.Second, err: refused}, took: 8 * time.Second, requests: 2, failure: refused},
+		{name: "keeps the first one's failure over a refusal only the second one heard", first: sending{after: 9 * time.Second, err: away}, second: sending{after: time.Second, err: refused}, took: 9 * time.Second, requests: 2, failure: away},
+		{name: "keeps the first one's failure that the second one outlasts", first: sending{after: 6 * time.Second, err: away}, second: sending{after: 3 * time.Second, err: broken}, took: 8 * time.Second, requests: 2, failure: away},
+		{name: "waits after the first one's rate limit", first: sending{after: 6 * time.Second, err: limited}, second: sending{after: 2 * time.Second}, took: 7 * time.Second, requests: 2, answered: "second"},
+		{name: "waits after the first one's server failure", first: sending{after: 6 * time.Second, err: broken}, second: sending{after: 2 * time.Second}, took: 7 * time.Second, requests: 2, answered: "second"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				one := &second{ended: t.Context().Err, final: func(err error) bool { return !errors.Is(err, away) }}
+				one := &second{ended: t.Context().Err}
 				one.spent.Store(testCase.spent)
 				current := &exchange{second: one}
 				current.sent.Store(!testCase.unsent)

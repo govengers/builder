@@ -2,9 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/client"
 )
 
 // secondAfter is how long a request that is safe to repeat waits for its answer before a second
@@ -17,8 +22,6 @@ type second struct {
 	// ended is the Err of the context the ride was to end with: no second request is sent once
 	// it says why.
 	ended func() error
-	// final says that a failure is the server's answer, which no repeat changes.
-	final func(error) bool
 }
 
 // answer is what one of the two requests of beside came back with.
@@ -32,9 +35,10 @@ type answer[T any] struct {
 // makes it once more beside the first: a request held on its way to a server that is gone is
 // answered by the one that took over, and nothing slow is cut off (B181). A ride sends one
 // such second request at most, so a server that is slow because it is overloaded is not asked
-// every few seconds. The first answer wins and the other request is given up; a failure waits
-// for the other request, unless it is the first request's final one. Only for requests under a
-// ride: a run's request under its id, and reads.
+// every few seconds. The first success wins and the other request is given up. A failure waits
+// for the other request, unless it is the first one's refusal that both get alike; of two
+// failures the first request's stands, since what became of it is what the ride must know. Only
+// for requests under a ride: a run's request under its id, and reads.
 func beside[T any](ctx context.Context, send func(context.Context) (T, error)) (T, error) {
 	current, rides := ctx.Value(exchangeKey{}).(*exchange)
 	if !rides || current.second == nil {
@@ -60,7 +64,7 @@ func beside[T any](ctx context.Context, send func(context.Context) (T, error)) (
 	open := 1
 	due := time.NewTimer(secondAfter)
 	defer due.Stop()
-	var failed *answer[T]
+	var held *answer[T] // the failure that waits for the other request
 	for {
 		select {
 		case <-due.C:
@@ -73,15 +77,15 @@ func beside[T any](ctx context.Context, send func(context.Context) (T, error)) (
 			}
 		case got := <-answers:
 			open--
-			if got.err == nil || (got.first && current.second.final(got.err)) {
+			if got.err == nil || (got.first && alike(got.err)) {
 				return got.value, got.err
 			}
 			if open > 0 {
-				failed = &got
+				held = &got
 				continue
 			}
-			if failed != nil {
-				got = telling(*failed, got, current.second.final)
+			if !got.first && held != nil {
+				got = *held
 			}
 			return got.value, got.err
 		}
@@ -93,14 +97,11 @@ func (s *second) claim() bool {
 	return s.ended() == nil && s.spent.CompareAndSwap(false, true)
 }
 
-// telling is the answer of two failed requests that says more: the first request's failure,
-// unless the second one heard the server's answer.
-func telling[T any](one, other answer[T], final func(error) bool) answer[T] {
-	if !one.first {
-		one, other = other, one
-	}
-	if final(other.err) {
-		return other
-	}
-	return one
+// alike says that a failure is a refusal of the request itself, which the other one of the two
+// gets as well: not one of the moment, as a rate limit, a server's own failure or a request
+// still running are.
+func alike(err error) bool {
+	var refusal *client.Error
+	return errors.As(err, &refusal) && !client.IsNotReplayable(err) && refusal.Code != livewire.CodeInProgress &&
+		refusal.Status >= http.StatusBadRequest && refusal.Status < http.StatusInternalServerError && refusal.Status != http.StatusTooManyRequests
 }

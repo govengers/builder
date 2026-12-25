@@ -59,10 +59,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 	ending := &ending{ride: r}
 	defer ending.watch(ctx, attempts)()
 	if !r.alone {
-		ending.second = &second{ended: ctx.Err, final: func(err error) bool {
-			_, again := r.classify(err)
-			return !again
-		}}
+		ending.second = &second{ended: ctx.Err}
 	}
 	told := false
 	var answered *client.Error // the last refusal the row went on after
@@ -255,7 +252,10 @@ func (h heed) RoundTrip(request *http.Request) (*http.Response, error) {
 	}))
 	response, err := h.base.RoundTrip(request)
 	if err == nil {
-		current.asked.Store(int64(askedWait(response.Header.Get("Retry-After"), time.Now())))
+		// a wait one of two requests was asked for stands, whatever the other one answers
+		if asked := askedWait(response.Header.Get("Retry-After"), time.Now()); asked > 0 {
+			current.asked.Store(int64(asked))
+		}
 	}
 	return response, err
 }
