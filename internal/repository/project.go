@@ -376,11 +376,18 @@ func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Proj
 
 // MirroredIDs answers the projects whose origin the server mirrors, read in pages.
 func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
+	return r.MirroredIDsEachPageWithin(ctx, nil)
+}
+
+// MirroredIDsEachPageWithin is MirroredIDs with each page within a bound of its own.
+func (r *ProjectRepository) MirroredIDsEachPageWithin(ctx context.Context, bound PageBound) ([]uuid.UUID, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var ids []uuid.UUID
 	after := uuid.Nil
 	for {
-		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
+		reading, cancel := bound.of(ctx)
+		page, err := queries.ListMirroredProjectIDs(reading, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
 		}
@@ -395,11 +402,18 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 // Images answers the pool's targets (B91), page by page: each project's images and those of its
 // open runs.
 func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, error) {
+	return r.ImagesEachPageWithin(ctx, nil)
+}
+
+// ImagesEachPageWithin is Images with each page within a bound of its own.
+func (r *ProjectRepository) ImagesEachPageWithin(ctx context.Context, bound PageBound) ([]model.ProjectImage, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var images []model.ProjectImage
 	after := uuid.Nil
 	for {
-		page, err := queries.ListProjectImages(ctx, sqlc.ListProjectImagesParams{After: after, PageSize: r.mirroredPage})
+		reading, cancel := bound.of(ctx)
+		page, err := queries.ListProjectImages(reading, sqlc.ListProjectImagesParams{After: after, PageSize: r.mirroredPage})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("projects' images: %w", mapError(err))
 		}

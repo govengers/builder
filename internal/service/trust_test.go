@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testwait"
@@ -127,7 +128,7 @@ func (p *trustProjects) ByID(context.Context, uuid.UUID) (*model.Project, error)
 	return &project, nil
 }
 
-func (p *trustProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+func (p *trustProjects) MirroredIDsEachPageWithin(context.Context, repository.PageBound) ([]uuid.UUID, error) {
 	return []uuid.UUID{p.project.ID}, nil
 }
 
@@ -589,7 +590,9 @@ func (p twoProjects) ByID(_ context.Context, id uuid.UUID) (*model.Project, erro
 	}, nil
 }
 
-func (p twoProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) { return p.ids, nil }
+func (p twoProjects) MirroredIDsEachPageWithin(context.Context, repository.PageBound) ([]uuid.UUID, error) {
+	return p.ids, nil
+}
 
 func TestTheDefaultBranchesAreWalkedFirstOverAllProjects(t *testing.T) {
 	graph := newMirrorGraph()

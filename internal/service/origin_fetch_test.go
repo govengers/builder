@@ -20,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/client/origin"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
@@ -79,7 +80,7 @@ func (p fixedProjects) ByID(context.Context, uuid.UUID) (*model.Project, error) 
 	return p.project, nil
 }
 
-func (p fixedProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+func (p fixedProjects) MirroredIDsEachPageWithin(context.Context, repository.PageBound) ([]uuid.UUID, error) {
 	if p.listed != nil {
 		close(p.listed)
 	}

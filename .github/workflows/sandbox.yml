@@ -393,14 +393,20 @@ jobs:
           sudo systemctl restart docker
           healthy builder-server-1
           healthy builder-agent-1
-          # a drain cut short by a second SIGUSR1 exits 143, and the agent comes back; without a server it gets no answer
+          # a further SIGUSR1 does nothing: without a server the drain gets no answer, and the agent stays in it
           restarts() { docker inspect -f '{{.RestartCount}}' builder-agent-1; }
           before="$(restarts)"
           docker compose -p builder stop server
           docker compose -p builder kill -s SIGUSR1 agent
           sleep 3
-          test "$(restarts)" = "$before"
           docker compose -p builder kill -s SIGUSR1 agent
+          sleep 3
+          test "$(restarts)" = "$before"
+          test "$(docker inspect -f '{{.State.Running}}' builder-agent-1)" = true
+          # SIGTERM from inside, which Docker does not take for a stop by hand, cuts the drain short: the agent exits
+          # 143 and on-failure starts it again
+          # || true: the exec ends with its own container and may answer 137; the restart count shows that it arrived
+          docker exec builder-agent-1 kill -TERM 1 || true
           for _ in $(seq 30); do
             [ "$(restarts)" -gt "$before" ] && break
             sleep 2

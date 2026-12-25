@@ -94,3 +94,38 @@ func TestAMovedRunIsOfferedAgainWhateverBecomesOfTheCommitsAnswer(t *testing.T) 
 		})
 	}
 }
+
+// An announcement its bound cut is made again: nothing else reads the queued run, so it would wait
+// for the next leading period.
+func TestAMovedRunsCutAnnouncementIsMadeAgain(t *testing.T) {
+	t.Parallel()
+	// the move's answer is late, so the change of the record finds the run still held and only the
+	// announcement offers it
+	commit := &moveCommit{answer: func(net.Conn) error {
+		time.Sleep(time.Second) //nolint:forbidigo // the change of the record is read meanwhile, which has no event
+		return nil
+	}}
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
+		Execution: testapplication.ExecutionOptions{
+			OnAgents: true, RecordAttemptTimeout: 2 * time.Second, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond },
+		},
+	})
+	// the first announcement outlasts its bound
+	_, err := application.Pool.Exec(t.Context(), `CREATE SEQUENCE announcements;
+CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+IF current_query() LIKE '%AnnounceQueuedRun%' THEN IF nextval('announcements') = 1 THEN PERFORM pg_sleep(5); END IF; END IF; RETURN NEW; END $$;
+CREATE TRIGGER linger BEFORE UPDATE ON runs FOR EACH ROW WHEN (OLD.* IS NOT DISTINCT FROM NEW.*) EXECUTE FUNCTION linger()`)
+	require.NoError(t, err)
+	first, second, assign := twoAgents(t, application)
+	second.Capacity(1, 1, 0)
+
+	first.Send(unprepared(assign, model.PreparationContainer, "it failed"))
+
+	var again protocol.Assign
+	second.Read(protocol.TypeAssign, &again)
+	require.Equal(t, assign.Assignment, again.Assignment)
+	var announced int
+	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT last_value FROM announcements").Scan(&announced))
+	require.Greater(t, announced, 1, "the first was cut")
+}

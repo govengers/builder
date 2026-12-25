@@ -22,9 +22,9 @@ import (
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
-// faultyRuns is a run service of its own over the application's record: fault is asked before
-// every one of its statements and may fail or hold it.
-func faultyRuns(t *testing.T, application *testapplication.Application, remote *git.Repositories, fault func(ctx context.Context) error) *service.RunService {
+// faultyPool is a pool of the application's database that asks fault before every statement
+// outside a transaction, and before every transaction.
+func faultyPool(t *testing.T, application *testapplication.Application, fault func(ctx context.Context) error) *pgxpool.Pool {
 	t.Helper()
 	config := application.Pool.Config().Copy()
 	config.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
@@ -36,6 +36,14 @@ func faultyRuns(t *testing.T, application *testapplication.Application, remote *
 	pool, err := pgxpool.NewWithConfig(t.Context(), config)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
+	return pool
+}
+
+// faultyRuns is a run service of its own over the application's record: fault is asked before
+// every one of its statements and may fail or hold it.
+func faultyRuns(t *testing.T, application *testapplication.Application, remote *git.Repositories, fault func(ctx context.Context) error) *service.RunService {
+	t.Helper()
+	pool := faultyPool(t, application, fault)
 	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: application.Audit})
 	require.NoError(t, err)
 	created, err := service.NewRunService(&service.RunServiceOptions{

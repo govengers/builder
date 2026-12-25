@@ -42,9 +42,9 @@ const sessionPrefix = "builder:"
 const (
 	resumeFirst = time.Second
 	resumeCap   = 15 * time.Second
-	// resumeAttemptTimeout bounds one attempt to resume: the lock waits for the former lock
+	// ResumeAttemptTimeout bounds one attempt to resume: the lock waits for the former lock
 	// session, which the database ends within 10 s of its loss, then the drain.
-	resumeAttemptTimeout = 2 * time.Minute
+	ResumeAttemptTimeout = 2 * time.Minute
 )
 
 // State is where a server stands in its installation's leadership.
@@ -766,7 +766,7 @@ func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 	}
 }
 
-// establish runs hooks.Establish on a fenced context bounded by resumeAttemptTimeout; the server
+// establish runs hooks.Establish on a fenced context bounded by ResumeAttemptTimeout; the server
 // leads once it succeeded and the lock session was not lost meanwhile (a unit of work with its own
 // wide event).
 func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error {
@@ -778,7 +778,7 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	fenced, release, generation := l.Fence(ctx)
 	defer release()
 	// no deadline: establishing commits, and a commit keeps its time
-	bounded, cancel := database.BoundContext(fenced, resumeAttemptTimeout)
+	bounded, cancel := database.BoundContext(fenced, ResumeAttemptTimeout)
 	defer cancel()
 	var err error
 	if hooks.Establish != nil {
@@ -910,7 +910,7 @@ func (l *Leader) lockAgain(ctx context.Context, kept *lockSession) (*lockSession
 	if kept == nil && l.options.Standbys {
 		return l.waitForLock(ctx, l.Epoch(), false, false)
 	}
-	bounded, cancel := context.WithTimeout(ctx, resumeAttemptTimeout)
+	bounded, cancel := context.WithTimeout(ctx, ResumeAttemptTimeout)
 	defer cancel()
 	if kept == nil {
 		return l.lock(bounded)
@@ -935,7 +935,7 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 	ctx = wideevent.NewContext(ctx, we)
 	session, err := l.lockAgain(ctx, l.takeKept())
 	// waiting for the lock takes as long as it takes: what follows it has a bound
-	attemptContext, cancel := context.WithTimeout(ctx, resumeAttemptTimeout)
+	attemptContext, cancel := context.WithTimeout(ctx, ResumeAttemptTimeout)
 	defer cancel()
 	var held drained
 	if err == nil {

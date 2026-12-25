@@ -148,7 +148,7 @@ func TestAWaitingRunsReplayedPushIsTaken(t *testing.T) {
 		Admit: kept.application.Execution.Intake.TryAdmit,
 		Woken: func(runs []uuid.UUID) {
 			for _, id := range runs {
-				_, err := kept.application.Execution.Intake.Reconcile(context.Background(), *kept.run(t, id))
+				_, err := kept.application.Execution.Intake.Reconcile(testapplication.Bounded(t), *kept.run(t, id))
 				assert.NoError(t, err)
 			}
 		},

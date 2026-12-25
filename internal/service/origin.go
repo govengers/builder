@@ -15,6 +15,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/origin"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 )
 
 // retryLadder is when a fetch with a failed step is tried again; after its last rung the step's
@@ -24,7 +25,7 @@ var retryLadder = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute
 // originProjects read what a fetch needs of a project (repository.ProjectRepository).
 type originProjects interface {
 	ByID(ctx context.Context, id uuid.UUID) (*model.Project, error)
-	MirroredIDs(ctx context.Context) ([]uuid.UUID, error)
+	MirroredIDsEachPageWithin(ctx context.Context, page repository.PageBound) ([]uuid.UUID, error)
 }
 
 // RelaySession is the relay of one fetch (origin.Session).
@@ -60,6 +61,7 @@ type leading interface {
 // fetch, retries and the stale status. Nothing polls: a fetch starts on a request, a timer is the
 // end of an interval or a retry's deadline.
 type OriginService struct {
+	within       boundedBy
 	projects     originProjects
 	relay        OpenRelay
 	repositories originRepositories
@@ -149,6 +151,8 @@ type OriginServiceOptions struct {
 	ChangeFeed livewire.ChangeFeed
 	// Secrets open a private origin's credential for the relay; nil fetches every origin without one.
 	Secrets *OriginSecrets
+	// WithTimeout is database.BoundContext but in a test.
+	WithTimeout boundedBy
 }
 
 // NewOriginService checks its options.
@@ -159,6 +163,7 @@ func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 		return nil, errors.New("origin service: Projects, Relay, Repositories, Fetcher, Publisher, Leadership, Room, Emitter, a positive Interval, AtOnce and Limits are required")
 	}
 	return &OriginService{
+		within:   boundedByDefault(options.WithTimeout),
 		projects: options.Projects, relay: options.Relay, repositories: options.Repositories, fetcher: options.Fetcher,
 		publisher: options.Publisher, leadership: options.Leadership, limits: options.Limits, interval: options.Interval,
 		atOnce: options.AtOnce, room: options.Room, unavailable: options.Unavailable, metrics: options.Metrics,

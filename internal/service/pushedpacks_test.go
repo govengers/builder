@@ -540,7 +540,7 @@ func TestTheBaseIsWrittenOnlyOnceTheRunIsQueued(t *testing.T) {
 			var application *testapplication.Application
 			options := testapplication.ExecutionOptions{Idle: true, IntakeRemote: func(remote *git.Repositories) service.Remote {
 				return &baseOrder{Repositories: remote, seen: seen, state: func(run uuid.UUID) model.RunState {
-					current, err := application.Runs.ByID(context.Background(), run)
+					current, err := application.Runs.ByID(testapplication.Bounded(t), run)
 					if err != nil {
 						return model.RunState("")
 					}

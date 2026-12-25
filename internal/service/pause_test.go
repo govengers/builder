@@ -909,7 +909,7 @@ func TestAPausedDispatcherLooksNothingUpUntilItResumes(t *testing.T) {
 	require.True(t, waiting, "the lookup waits in its order")
 	require.False(t, started, "no lookup reads or writes the record while paused (B81)")
 
-	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+	application.Resume(t, application.Execution.Dispatcher)
 	answered := awaitAnswer(t, application, run)
 	require.Equal(t, model.RunStateFinished, answered.State)
 	require.NotNil(t, answered.AnsweredFrom, "the resume starts the lookup that waited")
@@ -963,7 +963,7 @@ func TestAResumeWhoseAttemptEndedLeavesTheDispatcherPaused(t *testing.T) {
 	_, started := dispatcher.LookupOf(run)
 	require.False(t, started, "a given-up attempt dispatches nothing (B81)")
 
-	require.NoError(t, dispatcher.Resume(t.Context()))
+	application.Resume(t, dispatcher)
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict)
 }
 

@@ -54,7 +54,7 @@ func (k *keeping) try(t *testing.T, requested api.RequestedRunItem, commit strin
 
 func (k *keeping) run(t *testing.T, id uuid.UUID) *model.Run {
 	t.Helper()
-	run, err := k.application.Runs.ByID(t.Context(), id)
+	run, err := k.application.Runs.ByID(testapplication.Bounded(t), id)
 	require.NoError(t, err)
 	return run
 }
