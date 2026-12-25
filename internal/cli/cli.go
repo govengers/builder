@@ -15,6 +15,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/netfail"
 	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
@@ -26,6 +27,8 @@ type Connection struct {
 	APIKey    string
 	// Unit is the unit whose log the follower reads, none for a run's.
 	Unit follow.Unit
+	// Trust is the command's, one for every connection it makes to the server.
+	Trust *netfail.Trust
 }
 
 // LogFollower follows a run's log stream to its end frame (B72).
@@ -269,7 +272,8 @@ func (c *CLI) connect(command *cli.Command) (settings, API, error) {
 	if err != nil {
 		return settings{}, nil, err
 	}
-	api, err := c.options.NewAPI(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey})
+	resolved.trust = &netfail.Trust{}
+	api, err := c.options.NewAPI(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey, Trust: resolved.trust})
 	if err != nil {
 		return settings{}, nil, err
 	}
@@ -282,7 +286,7 @@ func (c *CLI) follower(resolved settings) (LogFollower, error) {
 
 // unitFollower is a follower of a unit's log, of a run's for the zero unit.
 func (c *CLI) unitFollower(resolved settings, unit follow.Unit) (LogFollower, error) {
-	return c.options.NewFollower(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey, Unit: unit})
+	return c.options.NewFollower(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey, Unit: unit, Trust: resolved.trust})
 }
 
 // requireArgument answers the single positional argument of a verb.

@@ -10,6 +10,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/netfail"
 	"github.com/govengers/builder/internal/patience"
 )
 
@@ -57,7 +58,7 @@ func (c *CLI) logCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
-			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command), limits: c.options.Lookups, again: askedCommand(runID, command)}
+			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command), limits: c.options.Lookups, again: askedCommand(runID, command), trust: resolved.trust}
 			if runID, err = verb.target(ctx, command, runID); err != nil {
 				return err
 			}
@@ -128,6 +129,7 @@ type logVerb struct {
 	reporter reporter
 	limits   patience.Limits
 	again    string // the command as asked for, for a lookup that gives up
+	trust    *netfail.Trust
 }
 
 // source answers the run that answered runID from the record (design B74).

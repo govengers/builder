@@ -32,19 +32,24 @@ Every verb exits with one of these (design B63, B132):
 The verdict is read only from the server's end frame, never guessed from a closed connection.
 
 **A server that goes away while a run is followed** (`run` once the run exists, `log`, also of a
-part, and the reads `log --part` and `log --source` need first), as while it is replaced, is not the
-run's end: the CLI tries again after growing waits of at most about 5 seconds, longer if the server
-asks for it (`Retry-After` on the log stream), and resumes the log where it stopped. It says one
-line on standard error when the server gives no answer (no connection, a proxy's 502, 503 or 504,
-or an answer that stopped on its way) and one when it is back, also with `--json`. Ctrl-C works
-during a wait and a handshake. A refusal (401, 403, 404) ends at once, and so does a name that does
-not resolve or a certificate the CLI does not trust before the stream ever opened. The follow ends
-after 5 minutes without progress, whatever the server answered in them, and after 6 answered
-attempts without progress (the attempts without an answer are not counted). After a failure, a
-stream on which the server gives no sign of life is given up with those 5 minutes too. Progress is
-a byte of the log, its end, or a stream that stayed open for 5 seconds; one given up as silent
-counts only if the server was heard on it for longer than 15 seconds. The CLI then exits 4 and
-prints the run's id with the command that follows it again; the run itself is not touched.
+part, and the reads `log --part` and `log --source` need first), as while it is replaced, is not
+the run's end: the CLI tries again after growing waits of at most about 5 seconds, longer if the
+server asks for it (`Retry-After` on the log stream), and resumes the log where it stopped. It says
+one line on standard error when the server gives no answer (no connection, a proxy's 502, 503 or
+504, or an answer that stopped on its way) and one when it is back, also with `--json`. Ctrl-C
+works during a wait and a handshake. A refusal (401, 403, 404) ends at once, and so does a name
+that does not resolve or a certificate the CLI does not trust before the stream ever opened. A
+certificate that does not verify is such a setting only until the command has once reached the
+server with one that did: after that it is waited out like a server that is away, as of a proxy
+that answers before it has loaded the server's certificate. Nothing is sent on such a connection,
+and what is verified stays the same. This holds for the follow, the reads, the request of a run and
+the push. The follow ends after 5 minutes without progress, whatever the server answered in them,
+and after 6 answered attempts without progress (the attempts without an answer are not counted).
+After a failure, a stream on which the server gives no sign of life is given up with those 5
+minutes too. Progress is a byte of the log, its end, or a stream that stayed open for 5 seconds;
+one given up as silent counts only if the server was heard on it for longer than 15 seconds. The
+CLI then exits 4 and prints the run's id with the command that follows it again; the run itself is
+not touched.
 
 **Before the run exists,** the request of `builder run` rides out a server that is away in the same
 way: it is sent again after growing waits of at most about 5 seconds, for 5 minutes, and however
@@ -53,20 +58,20 @@ It says one line on standard error at the first failure, with what failed, and o
 came, also with `--json`. It is tried again when the server gives no answer (no connection, an
 attempt without an answer for 30 seconds, a proxy's 502, 503 or 504), and up to 6 times when an
 answer came that is neither the run nor a refusal. Any other refusal ends at once (a refused key),
-and so does a wrong server URL (a name that does not resolve, a certificate the CLI does not
-trust or a TLS handshake it refuses, a redirect, of which only the target's scheme and host are
-said, a port that speaks another protocol than HTTP, a port beyond 65535, a proxy that refuses the
-tunnel with 401, 403 or 407). A wait the server asks for (`Retry-After`) is kept, as far as the
-5 minutes reach. Ctrl-C lets an attempt on its way finish, one without a
-connection for a second at most, and ends the wait before the next one. Where the server may have
-made the run already (its answer was lost), the CLI says so and goes on for up to 30 seconds to
-learn it; the same when the snapshot failed. The learned run is cancelled when it is one that is
-pushed to, or with `--cancel-on-interrupt`, also with `--no-follow`; a `--ref` run without that
-flag is named and goes on. A second Ctrl-C ends the CLI at once. A `--ref` run with `--no-follow` that
-was interrupted is named and ends with exit 4, not 0 (B63). Whenever the request ends while the
-server may have made the run (after the 5 minutes without an answer, or after an interrupt), the
-CLI exits 4, says why and says that a run may have been made: one that waits for its push ends by
-its push deadline, one of `--ref` runs.
+and so does a wrong server URL (a name that does not resolve, a certificate the CLI does not trust
+before the command has verified one, a TLS handshake it refuses, a redirect, of which only the
+target's scheme and host are said, a port that speaks another protocol than HTTP, a port beyond
+65535, a proxy that refuses the tunnel with 401, 403 or 407). A wait the server asks for
+(`Retry-After`) is kept, as far as the 5 minutes reach. Ctrl-C lets an attempt on its way finish,
+one without a connection for a second at most, and ends the wait before the next one. Where the
+server may have made the run already (its answer was lost), the CLI says so and goes on for up to
+30 seconds to learn it; the same when the snapshot failed. The learned run is cancelled when it is
+one that is pushed to, or with `--cancel-on-interrupt`, also with `--no-follow`; a `--ref` run
+without that flag is named and goes on. A second Ctrl-C ends the CLI at once. A `--ref` run with
+`--no-follow` that was interrupted is named and ends with exit 4, not 0 (B63). Whenever the request
+ends while the server may have made the run (after the 5 minutes without an answer, or after an
+interrupt), the CLI exits 4, says why and says that a run may have been made: one that waits for
+its push ends by its push deadline, one of `--ref` runs.
 
 ## Configuration
 

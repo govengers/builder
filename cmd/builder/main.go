@@ -85,10 +85,10 @@ func newCLI() (*cli.CLI, error) {
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {
-			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Version: version})
+			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Version: version, Trust: connection.Trust})
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
-			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Unit: connection.Unit, UserAgent: cli.UserAgent(version)})
+			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Unit: connection.Unit, UserAgent: cli.UserAgent(version), Trust: connection.Trust})
 		},
 		TakeSnapshot:   snapshot.Take,
 		Line:           snapshot.Line,

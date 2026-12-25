@@ -122,6 +122,9 @@ type Options struct {
 	HandshakeTimeout time.Duration // default 5 s
 	// UserAgent, when set, is sent with every handshake.
 	UserAgent string
+	// Trust hears of a verified certificate and, after one, lets a follow that has not opened a
+	// connection outlast one that does not verify; nil hears nothing.
+	Trust *netfail.Trust
 }
 
 const (
@@ -224,7 +227,7 @@ func (f *Follower) Follow(ctx context.Context, runID string, offset int64, outpu
 			return End{}, ctx.Err()
 		}
 		// a name or certificate that never worked is a wrong setting, not a server that is away
-		if !resumable(err) || (!session.everOpened && netfail.Unhealable(err)) {
+		if !resumable(err) || (!session.everOpened && f.options.Trust.Unhealable(err)) {
 			return End{}, err
 		}
 		progressed := life.delivered || life.held(f.options.MaximumBackoff, f.options.IdleTimeout, err)
@@ -453,6 +456,9 @@ func (f *Follower) dial(ctx context.Context, followed *target, offset int64) (*w
 	connection, response, err := f.dialAbortable(ctx, address.String(), header)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close() // the handshake's body is not read
+	}
+	if response != nil && f.base.Scheme == "wss" {
+		f.options.Trust.Verified() // an answer, whatever it says, came over a verified connection
 	}
 	if err == nil {
 		return connection, nil

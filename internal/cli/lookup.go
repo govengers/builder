@@ -276,7 +276,7 @@ func pauseAfter(ctx context.Context, budget *patience.Budget, failure patience.F
 func (l logVerb) lookUp(ctx context.Context, runID string, read func(context.Context) error) error {
 	_, err := ride{
 		limits:   l.limits,
-		classify: lookupFailure,
+		classify: l.lookupFailure,
 		lost:     func(cause error, patience time.Duration) { l.reporter.serverLost(runID, cause, patience) },
 		quiet:    true,
 		back:     l.reporter.serverAnswers,
@@ -286,7 +286,7 @@ func (l logVerb) lookUp(ctx context.Context, runID string, read func(context.Con
 
 // lookupFailure says whether a failed read may be tried again, as a follow's handshake may, and
 // whether the server gave no answer.
-func lookupFailure(err error) (unanswered, again bool) {
+func (l logVerb) lookupFailure(err error) (unanswered, again bool) {
 	var refusal *client.Error
 	if errors.As(err, &refusal) {
 		if noServer(refusal) {
@@ -295,7 +295,7 @@ func lookupFailure(err error) (unanswered, again bool) {
 		return false, refusal.Status == http.StatusTooManyRequests || refusal.Status >= http.StatusInternalServerError
 	}
 	// an answer that was read whole and does not decode is neither away nor worth asking again
-	away := noAnswer(err)
+	away := noAnswer(l.trust, err)
 	return away, away
 }
 
@@ -309,13 +309,13 @@ func noServer(refusal *client.Error) bool {
 }
 
 // noAnswer is a transport failure or timeout, or an answer that stopped on its way, that a server
-// which is back may not repeat (see netfail.Unhealable).
-func noAnswer(err error) bool {
+// which is back may not repeat (see netfail.Trust.Unhealable).
+func noAnswer(trust *netfail.Trust, err error) bool {
 	var (
 		transport   net.Error
 		interrupted *netfail.InterruptedError
 	)
-	return (errors.As(err, &transport) || errors.As(err, &interrupted)) && !netfail.Unhealable(err)
+	return (errors.As(err, &transport) || errors.As(err, &interrupted)) && !trust.Unhealable(err)
 }
 
 // followAgain ends the error of a lookup whose budget was spent with the command to repeat.

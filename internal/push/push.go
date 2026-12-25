@@ -28,6 +28,7 @@ import (
 
 	"github.com/govengers/builder/internal/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/netfail"
 	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -49,6 +50,9 @@ type Target struct {
 	// Waiting, when set, hears once per step of a push that the server is away and for how long
 	// the step is tried.
 	Waiting func(cause error, patience time.Duration)
+	// Trust is the command's: once a certificate of the server has verified, git's failure to
+	// verify one is tried again, as a proxy that has not loaded the server's passes.
+	Trust *netfail.Trust
 }
 
 const redacted = "[redacted]"
@@ -277,7 +281,8 @@ func (s pushSession) retrying(ctx context.Context, attempt func() error) error {
 		// a push the server could not store is as one nobody answered: the same outage, outlasted
 		// by patience
 		away := errors.Is(err, errSilent) || matches(err, noLeaderAnswer) || matches(err, askedAgain) ||
-			(matches(err, endedInProtocol) && !matches(err, passingAnswer))
+			(matches(err, endedInProtocol) && !matches(err, passingAnswer)) ||
+			(s.target.Trust.Reached() && matches(err, unverifiedCertificate))
 		if !away && !matches(err, passingAnswer) {
 			return err
 		}
@@ -324,6 +329,10 @@ var (
 		`Empty reply from server|Operation too slow|transfer closed with|was not closed cleanly`)
 	// passingAnswer is a server's own failure that may pass.
 	passingAnswer = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)`)
+	// unverifiedCertificate is what curl, with any of its TLS libraries, says of a certificate
+	// that does not verify.
+	unverifiedCertificate = regexp.MustCompile(`SSL certificate problem|server certificate verification failed|` +
+		`no alternative certificate subject name|SSL peer certificate`)
 	// endedInProtocol is what git says of an answer that ended in order as HTTP and in the middle
 	// of git's protocol, as of a leader that goes while it answers: no status, no curl code. A
 	// refusal ends like that too, behind the line that says why, so those are asked first.
