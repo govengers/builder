@@ -8,6 +8,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -106,10 +107,32 @@ func (d *AgentDispatch) movedOff(ctx context.Context, run model.Run, key uuid.UU
 	if agent != nil {
 		d.tellRead(ctx, agent, period, settledFrame(run.ID, fence, run.State, false), &run)
 	}
-	if err := d.runs.AnnounceQueued(ctx, run.ID); err != nil { // the next resync offers it then
-		we.Err("run.announce_error", err).Bool("degraded", true)
-	}
+	d.announceMoved(ctx, period, run.ID, 1)
 	d.assign()
+}
+
+// announceMoved announces the run queued off its agent, the try-th time, and tries again after a
+// backoff until it landed or period is over: nothing else reads a queued run unprompted.
+func (d *AgentDispatch) announceMoved(ctx context.Context, period uint64, run uuid.UUID, try int) {
+	announcing, cancel := database.BoundContext(ctx, d.attemptTimeout)
+	defer cancel()
+	err := d.runs.AnnounceQueued(announcing, run)
+	if err == nil {
+		return
+	}
+	wideevent.FromContext(ctx).Err("run.announce_error", err).Bool("degraded", true)
+	d.afterFunc(retryBackoff(try), func() {
+		d.mutex.Lock()
+		owned, serving := d.owns(period), d.leadingContext()
+		d.mutex.Unlock()
+		if !owned {
+			return
+		}
+		we := wideevent.Begin(d.emitter, "run.announce")
+		defer we.Emit()
+		we.UUID("run.id", run)
+		d.announceMoved(wideevent.NewContext(serving, we), period, run, try+1)
+	})
 }
 
 // movedAlready takes a finished the record refused: where the record shows the run queued off
