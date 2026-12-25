@@ -144,6 +144,8 @@ type Session struct {
 
 	answerBytes atomic.Int64
 	closing     sync.Once
+	// closed is set before Close cancels the requests still running.
+	closed atomic.Bool
 
 	mutex   sync.Mutex
 	failure error
@@ -225,6 +227,7 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) shutdown() {
+	s.closed.Store(true)
 	s.cancel()
 	shutdownContext, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
