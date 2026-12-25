@@ -380,7 +380,7 @@ func (r *LogReader) measure(ctx context.Context, size int64) error {
 	var length *int64
 	var lost bool
 	if r.Kind != "" {
-		assignment, err := r.service.runs.AssignmentByID(ctx, r.log)
+		assignment, err := r.assignment(ctx)
 		if err != nil || assignment.Fence != r.generation {
 			return err
 		}
@@ -420,9 +420,14 @@ func (r *LogReader) Lacking(offset int64) []byte {
 // frame: a reader may have read more of it from the former leader (design B163).
 func (r *LogReader) PastEndIsEnd() bool { return r.service.mender != nil }
 
+// assignment reads the assignment the log is of, for its reader.
+func (r *LogReader) assignment(ctx context.Context) (*model.Assignment, error) {
+	return awaitRead(ctx, r.service, func(ctx context.Context) (*model.Assignment, error) { return r.service.runs.AssignmentByID(ctx, r.log) })
+}
+
 // claimAttempt claims the log of an execution the record shows ended, and says whether it did.
 func (r *LogReader) claimAttempt(ctx context.Context) (bool, error) {
-	assignment, err := r.service.runs.AssignmentByID(ctx, r.log)
+	assignment, err := r.assignment(ctx)
 	if err != nil {
 		return false, err
 	}
