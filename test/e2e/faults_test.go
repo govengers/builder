@@ -128,6 +128,13 @@ func TestTakeoverOfALeaderCutOffItsDatabase(t *testing.T) {
 	waiting.requireRun(t, installed)
 }
 
+// awaitReady waits until a server that paused is ready again and answers when it was seen.
+func awaitReady(t *testing.T, server *builder) time.Time {
+	t.Helper()
+	require.Eventually(t, func() bool { return ready(server) }, takeover, 100*time.Millisecond, "the same server leads again")
+	return time.Now()
+}
+
 // awaitPause waits for the leader's event of the leadership it lost, with which its pause
 // begins, and answers when it was read.
 func awaitPause(t *testing.T, server *builder) time.Time {
@@ -183,9 +190,9 @@ func TestTakeoverNotOnARestartOfTheDatabase(t *testing.T) {
 	link.stop()
 	time.Sleep(5 * time.Second)
 	link.down.Store(false)
-	require.Eventually(t, func() bool { return ready(installed.leader) }, takeover, 100*time.Millisecond, "the same server leads again")
-	led := awaitResume(t, installed.leader)
-	installed.agent.requireBack(t, comeback{"the agent", fault, led, agentReturns, installed.leader, epoch})
+	readied := awaitReady(t, installed.leader)
+	awaitResume(t, installed.leader) // it paused and went on, rather than never noticing
+	installed.agent.requireBack(t, comeback{"the agent", fault, readied, agentReturns, installed.leader, epoch})
 	installed.callers.requireKept(t, "the follower's stream", fault)
 	require.Equal(t, epoch, epochOf(t, installed.database), "no raise")
 	command.release(t)
@@ -209,8 +216,8 @@ func TestTakeoverNotOnALongOutageOfTheDatabase(t *testing.T) {
 	time.Sleep(time.Until(fault.Add(outage)))
 	link.down.Store(false)
 	led := awaitResume(t, installed.leader)
-	require.Eventually(t, func() bool { return ready(installed.leader) }, takeover, 100*time.Millisecond, "the same server leads again")
-	installed.agent.requireBack(t, comeback{"the agent", fault, led, agentReturns, installed.leader, epoch})
+	readied := awaitReady(t, installed.leader)
+	installed.agent.requireBack(t, comeback{"the agent", fault, readied, agentReturns, installed.leader, epoch})
 	installed.callers.requireBack(t, comeback{"the follower", fault, led, followerReturns, installed.leader, 0})
 	require.Equal(t, epoch, epochOf(t, installed.database), "no raise")
 	command.release(t)
@@ -224,9 +231,13 @@ const (
 	letGo   = 20 * time.Second
 	letGoBy = 25 * time.Second
 	noticed = 200 * time.Millisecond
-	// an agent that holds a running run tries again after at most 1 s (B85); a follower waits
-	// at most 5 s between two attempts
-	agentReturns    = 2 * time.Second
+	// An agent comes back once a server is ready, which is up to a second after it leads again:
+	// readiness is cached that long, so the resume's event is too early to count from. From
+	// readiness on: a dial under way may have asked just before and takes up to the front's
+	// probe to fail, an agent that holds a running run then waits at most 1 s (B85), and the
+	// next dial is welcomed within half a second.
+	agentReturns = frontProbe + time.Second + 500*time.Millisecond
+	// a follower waits at most 5 s between two attempts
 	followerReturns = 7 * time.Second
 )
 
