@@ -64,7 +64,7 @@ func TestAWaitingPushOfAnotherTreeThanItsHeadersNeverGoesOut(t *testing.T) {
 				release()
 				if !moved {
 					moved = true
-					_, queuing = intake.Reconcile(t.Context(), *run)
+					_, queuing = intake.Reconcile(testapplication.Bounded(t), *run)
 				}
 			}, admitted
 		},

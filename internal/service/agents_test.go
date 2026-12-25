@@ -21,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
@@ -595,7 +596,9 @@ func TestAFailedKeyCheckIsCheckedAgain(t *testing.T) {
 // noProjects are a record without projects: the pool has no targets.
 type noProjects struct{}
 
-func (noProjects) Images(context.Context) ([]model.ProjectImage, error) { return nil, nil }
+func (noProjects) ImagesEachPageWithin(context.Context, repository.PageBound) ([]model.ProjectImage, error) {
+	return nil, nil
+}
 
 // anyPolicy is a hub's policy of a test that answers nothing from the record.
 func anyPolicy(model.AgentConnection) string { return "sha256:test" }

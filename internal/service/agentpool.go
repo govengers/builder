@@ -14,11 +14,12 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 )
 
 // PoolProjects reads the pool's targets from the record: the images every project runs (B91, B135).
 type PoolProjects interface {
-	Images(ctx context.Context) ([]model.ProjectImage, error)
+	ImagesEachPageWithin(ctx context.Context, page repository.PageBound) ([]model.ProjectImage, error)
 }
 
 // agentPool is the leader's side of the agents' pool (B83, B91), the first step of W9b: the
@@ -84,7 +85,7 @@ func (p *agentPool) Targets() ([]protocol.PoolTarget, int64) {
 // refresh reads the targets from the record; changed, they get the next generation and the frame
 // that announces them, nil otherwise.
 func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) {
-	images, err := p.projects.Images(ctx)
+	images, err := p.projects.ImagesEachPageWithin(ctx, withinAttempt)
 	if err != nil {
 		return nil, fmt.Errorf("the pool's targets: %w", err)
 	}
@@ -246,17 +247,17 @@ func (p *agentPool) Digest(agent, project uuid.UUID, reference string) string {
 }
 
 // refreshPool reads the targets again and sends a change to every current connection (B91); a
-// failed read is said and leaves the targets as they were, until the next change or resynchronisation.
-func (h *AgentHub) refreshPool(ctx context.Context) {
+// failed read is said, leaves the targets as they were and is tried again (refreshPoolUntil).
+func (h *AgentHub) refreshPool(ctx context.Context) reconcileOutcome {
 	frame, err := h.pool.refresh(ctx)
 	if err != nil {
 		we := wideevent.Begin(h.emitter, "agent.pool_targets")
 		we.Bool("degraded", true).Failure(err)
 		we.Emit()
-		return
+		return reconcileFailed
 	}
 	if frame == nil {
-		return
+		return reconciled
 	}
 	h.mutex.Lock()
 	links := make([]*agentLink, 0, len(h.current))
@@ -274,17 +275,21 @@ func (h *AgentHub) refreshPool(ctx context.Context) {
 	if h.observer != nil {
 		h.observer.PoolChanged()
 	}
+	return reconciled
 }
 
-// refreshPoolUntil refreshes the pool's targets at every wake until ctx ends (AgentHub.Run).
-func (h *AgentHub) refreshPoolUntil(ctx context.Context, wake <-chan struct{}) {
+// refreshPoolUntil refreshes the pool's targets at every wake until ctx ends (AgentHub.Run); a
+// refresh that failed wakes itself again after a backoff.
+func (h *AgentHub) refreshPoolUntil(ctx context.Context, wake chan struct{}) {
 	defer func() { _ = recover() }() // CON-001: a panic here only ends the pool's refreshes
+	retry := newAgentRetry(func() { signal(wake) })
+	defer retry.stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
-			h.refreshPool(ctx)
+			retry.after(h.refreshPool(ctx))
 		}
 	}
 }

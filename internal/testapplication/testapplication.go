@@ -53,6 +53,7 @@ const AdminKey = "test-admin-key-0123456789abcdefghijklmnop"
 
 // Application is builder wired on a test's database and served.
 type Application struct {
+	bounds   *boundWatch
 	Pool     *pgxpool.Pool
 	Engine   *livewire.Engine
 	Registry *livewire.Registry
@@ -108,7 +109,7 @@ type Repositories struct {
 // NewRepositories builds the repositories on a test's own database.
 func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories, *pgxpool.Pool) {
 	t.Helper()
-	pool := testdatabase.Pool(t, database)
+	pool, _ := watchedPool(t, testdatabase.Pool(t, database))
 	return newRepositories(t, pool), pool
 }
 
@@ -150,7 +151,8 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 // NewWithExecution is New with the execution configured.
 func NewWithExecution(t *testing.T, database *postgrestest.Server, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
-	return build(t, foundation{pool: testdatabase.Pool(t, database), events: &Events{}}, options, changes...)
+	pool, bounds := watchedPool(t, testdatabase.Pool(t, database))
+	return build(t, foundation{pool: pool, bounds: bounds, events: &Events{}}, options, changes...)
 }
 
 // foundation is what an application is built on: its pool, the leader that leads its database (nil
@@ -159,6 +161,7 @@ type foundation struct {
 	pool   *pgxpool.Pool
 	leader *leadership.Leader
 	events *Events
+	bounds *boundWatch // what holds the pool's statements to a bound
 }
 
 // SealKeys is the test server's SEAL_KEYS: one key, so the API seals and opens origin secrets as
@@ -179,7 +182,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	t.Helper()
 	pool, leader := base.pool, base.leader
 	repositories := newRepositories(t, pool)
-	application := &Application{Pool: pool, Events: base.events, Audit: repositories.Audit, Leader: leader}
+	application := &Application{Pool: pool, bounds: base.bounds, Events: base.events, Audit: repositories.Audit, Leader: leader}
 	var err error
 	application.Keys, err = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -426,8 +429,9 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	t.Cleanup(leader.Close) // after the pool's close and the application's stop, which run first
 	configuration, err := database.PoolConfig(options.URL, 8, leader)
 	require.NoError(t, err)
+	bounds := watch(t, configuration)
 	if options.BeforeStatement != nil {
-		configuration.ConnConfig.Tracer = observingTracer{QueryTracer: configuration.ConnConfig.Tracer, before: options.BeforeStatement}
+		configuration.ConnConfig.Tracer = observingTracer{tracer: bounds, before: options.BeforeStatement}
 	}
 	leader.ConfigurePool(configuration)
 	if options.WrapDial != nil { // outermost: the test's connection is the one pgx holds
@@ -436,7 +440,7 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	pool, err := database.Open(t.Context(), configuration)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	application := build(t, foundation{pool: pool, leader: leader, events: options.Events}, options.Execution)
+	application := build(t, foundation{pool: pool, leader: leader, events: options.Events, bounds: bounds}, options.Execution)
 	stopRun := application.stop
 	application.stop = sync.OnceFunc(func() {
 		stopRun()
@@ -463,13 +467,13 @@ func (o LeadingOptions) metrics(t *testing.T) *leadership.Metrics {
 
 // observingTracer tells a test of every statement before it is sent.
 type observingTracer struct {
-	pgx.QueryTracer
+	tracer
 	before func(connection *pgx.Conn, statement string)
 }
 
 func (t observingTracer) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	t.before(connection, data.SQL)
-	return t.QueryTracer.TraceQueryStart(ctx, connection, data)
+	return t.tracer.TraceQueryStart(ctx, connection, data)
 }
 
 // BaseURL is the API's base URL on the test server.

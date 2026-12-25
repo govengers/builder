@@ -949,7 +949,7 @@ func TestAPausedServerAnswersNoDrain(t *testing.T) {
 	agent.Send(drainingReport)
 
 	noFrameButTargets(t, agent, time.Second)
-	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+	application.Resume(t, application.Execution.Dispatcher)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
 	require.Equal(t, assigned.ID, assign.Assignment)
