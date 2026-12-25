@@ -189,8 +189,13 @@ var unlockTimeout = 5 * time.Second
 // unlockMaintenance releases the maintenance's session lock within unlockTimeout. An unlock that
 // fails or runs out of time closes the session instead, which ends the lock with it; Maintain's
 // release then hands the closed connection back, and the pool destroys it, with its BeforeClose
-// (the leadership forgets the session).
+// (the leadership forgets the session). A connection that is closed already, by a cut of the
+// caller's or by a loss a statement told of, took its lock with it: a statement on it would only be
+// reported as another lost session.
 func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn, table FactTable) {
+	if connection.Conn().IsClosed() {
+		return
+	}
 	unlocking, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 	defer cancel()
 	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext('"+table.maintenanceLock()+"'))"); err == nil {

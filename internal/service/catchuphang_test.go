@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
@@ -65,7 +66,8 @@ type boundCalls struct {
 }
 
 func (c boundCalls) at(ctx context.Context, call string) error {
-	_, bounded := ctx.Deadline()
+	// the catch-up's own bound, not a deadline, which its commits would take for theirs
+	_, bounded := database.BoundOf(ctx)
 	if c.clocked {
 		bounded = boundOf(ctx) != nil
 	}
