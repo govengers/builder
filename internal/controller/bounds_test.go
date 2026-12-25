@@ -20,5 +20,7 @@ func TestEveryExemptionFromTheBoundsIsUsed(t *testing.T) {
 	require.NoError(t, err)
 	testapplication.Receive(t, pushes, testapplication.AwaitDeadline, "the run's snapshot")
 
-	require.Empty(t, application.UnusedExemptions())
+	// the log's stream reads the record while it follows a unit's log, which only a test of an
+	// agent's run does: TestTheCLIReadsUnitAndBuildLogsFromTheServer holds that entry in use
+	require.Equal(t, []string{testapplication.LogStreamDetacher}, application.UnusedExemptions())
 }
