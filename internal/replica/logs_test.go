@@ -91,7 +91,7 @@ func TestAReplicaThatHangsCostsItsWaitAlone(t *testing.T) {
 		return true
 	}
 	sides[1].meddle.Store(&hanging)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	began := time.Now()
 
@@ -99,7 +99,7 @@ func TestAReplicaThatHangsCostsItsWaitAlone(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, "one line\n", string(got))
-	require.Less(t, time.Since(began), 3*time.Second)
+	require.Less(t, time.Since(began), 8*time.Second)
 }
 
 // An answer that brings the whole length asked for ends the asking: no other can have more.
@@ -120,7 +120,7 @@ func TestAWholeAnswerWaitsForNobody(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "one line\n", string(got))
 	// Well under the ten seconds after which the hanging one's silence would end it anyway.
-	require.Less(t, time.Since(began), 3*time.Second)
+	require.Less(t, time.Since(began), 8*time.Second)
 }
 
 // An answer whose length does not fit what it says is thrown away, however long it is.

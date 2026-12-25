@@ -15,7 +15,6 @@ import (
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
-	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/telemetry"
 )
@@ -110,7 +109,7 @@ func cachesHostOf(t *testing.T, executor runs.Executor, saveBound time.Duration,
 				removeSetAside: func() { close(calls.removed) },
 			}}, nil
 		},
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	return host, calls, run

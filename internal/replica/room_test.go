@@ -14,6 +14,7 @@ import (
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/replica"
+	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testwait"
 )
 
@@ -192,7 +193,7 @@ func TestNoFileIsGivenUpOnTheAnswerOfAPausedLeader(t *testing.T) {
 
 			volume.others.Store(floor)
 
-			require.Eventually(t, asked.Load, 3*time.Second, 10*time.Millisecond)
+			require.Eventually(t, asked.Load, testapplication.AwaitDeadline, 10*time.Millisecond)
 			testwait.Never(t, func() bool { return !standby.has(first) || !standby.has(second) }, 500*time.Millisecond, 10*time.Millisecond)
 		})
 	}

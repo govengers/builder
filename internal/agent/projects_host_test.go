@@ -13,7 +13,6 @@ import (
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/protocol"
-	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -34,7 +33,7 @@ func TestARestrictedHostNamesItsProjectsAndRunsNoOther(t *testing.T) {
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		PoolRhythm: 100 * time.Millisecond, StopBound: 2 * time.Second,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 	})
 	require.NoError(t, err)
 	agent.RoomForImages(host)
