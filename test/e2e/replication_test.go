@@ -198,6 +198,14 @@ func TestWithoutStandbysThereAreNoRoutesBetweenReplicas(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// A leader confirms every 3 s, as long as a drain to its cut lasts: a stop made right behind a
+// confirmation may see no other one. So the stop is made stopAfter a confirmation, the next one
+// well inside the drain, and one that came later than stopLatest waits for another.
+const (
+	stopAfter  = 1500 * time.Millisecond
+	stopLatest = 2 * time.Second
+)
+
 // A stop's drain is still a leading time: the server goes on confirming, and so goes on writing
 // until when its disk holds what the record says (B166). A request that never ends holds the drain
 // to its cut.
@@ -206,20 +214,31 @@ func TestALeaderThatStopsGoesOnMarkingItsCopies(t *testing.T) {
 	database, data := postgres.Database(t)+replicating, t.TempDir()
 	server := startWith(t, launch{database: database, data: data, until: "startup.lead", environment: standbys})
 	mark := filepath.Join(data, "copied-until")
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(mark)
-		return err == nil
-	}, takeover, 100*time.Millisecond)
+	marked := func() (time.Time, bool) {
+		written, err := os.ReadFile(mark) //nolint:gosec // G304: a file of this test's server
+		if err != nil {
+			return time.Time{}, false
+		}
+		until, err := time.Parse(time.RFC3339Nano, string(written))
+		return until, err == nil
+	}
 	held := hold(t, server)
-	began := time.Now()
+	var began time.Time
+	require.Eventually(t, func() bool {
+		last, written := marked()
+		if !written || time.Since(last) > stopLatest {
+			return false
+		}
+		time.Sleep(time.Until(last.Add(stopAfter))) //nolint:forbidigo // the stop's place between two confirmations
+		began = time.Now()
+		return began.Sub(last) <= stopLatest
+	}, takeover, 100*time.Millisecond, "a confirmation to stop behind")
 
 	server.stop(t)
 
 	held.neverASuccess(t)
 
-	written, err := os.ReadFile(mark) //nolint:gosec // G304: a file of this test's server
-	require.NoError(t, err)
-	until, err := time.Parse(time.RFC3339Nano, string(written))
-	require.NoError(t, err)
-	require.Greater(t, until.Sub(began), time.Second, "confirmations of the drain")
+	until, written := marked()
+	require.True(t, written)
+	require.Greater(t, until.Sub(began), 500*time.Millisecond, "a confirmation of the drain")
 }
