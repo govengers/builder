@@ -44,12 +44,14 @@ red TestPanic -run '^TestPanic$'
 red TestExitZero -run '^TestExitZero$'
 red TestExitThree -run '^TestExitThree$'
 red TestHang -run '^TestHang$' -timeout 2s
-# -v would take the marks from the events, by which a failed test is told from its output
-red TestFail -v -test.v -run '^TestFail$'
+suite -run '^(TestPass|TestFlags)$'
+[ "$status" -eq 0 ] || fail "passing tests with the run's own flags: status $status"
+package_is pass "passing tests"
 
-suite -run '^TestPass$'
-[ "$status" -eq 0 ] || fail "a passing test: status $status"
-package_is pass "a passing test"
+# -v would take the marks from the events, by which a test's output is told from a failed test
+suite -v -test.v -run '^TestPrintsAFailure$'
+[ "$status" -eq 0 ] || fail "a test that prints a failure: status $status"
+! grep -q '"Test":"TestGhost"' "$work/events" || fail "with -v, a line of a test's output is taken for a test"
 
 for flags in "-run ^TestNone$" "-run ^TestPass$ -skip ^TestPass$"; do
     # shellcheck disable=SC2086 # the flags are words
