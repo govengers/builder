@@ -119,7 +119,7 @@ func TestAStandbyFinishesTheClaimOfOneThatStopped(t *testing.T) {
 	timing.Still, timing.Abandoned = 500*time.Millisecond, 10*time.Second
 	second := newStandby(t, url, installation, timing)
 	acquired := waiting(t, second)
-	stays(t, leader, time.Second) // the claimant has its time
+	stays(t, leader, 3*time.Second) // the claimant has its time
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the other one leads"))
 	ended(t, leader, "the frozen leader is ended")
 }
