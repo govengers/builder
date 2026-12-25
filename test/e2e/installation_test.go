@@ -80,10 +80,13 @@ func startInstallationOn(t *testing.T, reach func(database string) (leader, stan
 	return started
 }
 
+// frontProbe bounds the front's question whether a server is ready.
+const frontProbe = time.Second
+
 // dialTheReady dials whichever server answers ready. The servers are asked side by side, so one
 // that stands still holds up no connection.
 func dialTheReady(servers ...*builder) func(ctx context.Context) (net.Conn, error) {
-	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	client := &http.Client{Timeout: frontProbe, Transport: &http.Transport{DisableKeepAlives: true}}
 	return func(ctx context.Context) (net.Conn, error) {
 		answers := make(chan string, len(servers))
 		for _, server := range servers {
