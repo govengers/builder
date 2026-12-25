@@ -89,3 +89,19 @@ func TestAFinalRefusalIsNotPushedAgain(t *testing.T) {
 	require.Equal(t, 2, attemptsOf(t, "remote: builder: refs/runs/x was pushed already; the commit 0123 is the one that runs"+model.PushAgain+cut),
 		"a ref there is asked for again: the run may wait still")
 }
+
+// Each TLS library curl is built with names a certificate that does not verify in words of its own.
+func TestEveryWordingOfAnUnverifiedCertificateIsRead(t *testing.T) {
+	t.Parallel()
+	for _, said := range []string{
+		"SSL certificate problem: unable to get local issuer certificate",
+		"SSL certificate verification failed: certificate signer not trusted. (CAfile: none CRLfile: none)",
+		"SSL certificate OpenSSL verify result: self-signed certificate (18)",
+		"server verification failed: certificate signer not trusted. (CAfile: none CRLfile: none)",
+		"server certificate verification failed. CAfile: none CRLfile: none",
+		"SSL: certificate subject name (default.example.com) does not match target host name 'builder.example.com'",
+		"SSL: no alternative certificate subject name matches target host name 'builder.example.com'",
+	} {
+		require.True(t, unverifiedCertificate.MatchString("fatal: unable to access 'https://builder.example.com/': "+said), said)
+	}
+}

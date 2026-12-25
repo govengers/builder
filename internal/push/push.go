@@ -331,7 +331,8 @@ var (
 	passingAnswer = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)`)
 	// unverifiedCertificate is what curl, with any of its TLS libraries, says of a certificate
 	// that does not verify.
-	unverifiedCertificate = regexp.MustCompile(`SSL certificate problem|server certificate verification failed|` +
+	unverifiedCertificate = regexp.MustCompile(`SSL certificate (problem|verification failed|OpenSSL verify result)|` +
+		`server (certificate )?verification failed|SSL: certificate subject name|` +
 		`no alternative certificate subject name|SSL peer certificate`)
 	// endedInProtocol is what git says of an answer that ended in order as HTTP and in the middle
 	// of git's protocol, as of a leader that goes while it answers: no status, no curl code. A
