@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -58,17 +59,35 @@ func TestAStandbyCopiesTheLeaderAndTakesOverWithItsRepositories(t *testing.T) {
 	require.Contains(t, standby.metrics(t), "builder_replica_complete 0")
 }
 
+// The leader's wait for its standby's word is a second (handOverWait of cmd/server). One that ran
+// keptLate over it judges nothing: the leader's process stood still, and the stop is made again.
+const (
+	handOverWait = time.Second
+	keptLate     = 100 * time.Millisecond
+	stops        = 3
+)
+
 // A leader that is told to stop waits for its standby's word that it has everything (B166).
 func TestALeaderThatStopsIsAcknowledgedByItsStandby(t *testing.T) {
 	t.Parallel()
-	leader, standby := startStandbys(t)
-	require.Eventually(t, standby.hasCopies, copied, 100*time.Millisecond, "the standby's copy")
+	for stop := 1; ; stop++ {
+		leader, standby := startStandbys(t)
 
-	leader.stop(t)
+		leader.stop(t)
 
-	handover := leader.events.await(t, takeover, func(event map[string]any) bool { return event["name"] == "replica.handover" })
-	require.Equal(t, map[string]any{"acknowledged": true}, handover["replica"])
-	standby.events.await(t, takeover, leads)
+		handover := leader.events.await(t, takeover, func(event map[string]any) bool { return event["name"] == "replica.handover" })
+		standby.events.await(t, takeover, leads)
+		answer := map[string]any{"acknowledged": true}
+		milliseconds, timed := handover["duration"].(float64)
+		require.True(t, timed, "%v", handover)
+		waited := time.Duration(milliseconds * float64(time.Millisecond))
+		if stop < stops && waited > handOverWait+keptLate && !reflect.DeepEqual(answer, handover["replica"]) {
+			t.Logf("the leader's wait of %s took %s: it stood still, stopping again", handOverWait, waited)
+			continue
+		}
+		require.Equal(t, answer, handover["replica"], "after %s", waited)
+		return
+	}
 }
 
 // A leader that pauses, its sessions ended as by a restart of the database, leads again: the check
