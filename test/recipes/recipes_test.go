@@ -21,7 +21,7 @@ import (
 )
 
 // header is a recipe's first line in the justfile: its name, its parameters, its dependencies.
-var header = regexp.MustCompile(`(?m)^(_?[a-z][a-z0-9-]*)( [^:=\n]*)?:([^=\n]*)$`)
+var header = regexp.MustCompile(`(?m)^(_?[a-z][a-z0-9-]*)( (?:[^:="\n]|="[^"\n]*")*)?:([^=\n]*)$`)
 
 // generatedPackages is the justfile's list of the packages that hold generated Go files, generatedFile the line
 // that makes a file one.
@@ -69,7 +69,8 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 		require.Contains(t, dependencies, name, "part %s runs no recipe of the justfile", part.Name)
 		parts = append(parts, name)
 		switch name {
-		case "part-service", "part-unit": // together the recipe `test`
+		case "part-build": // the program part-service-built runs, no check of its own
+		case "part-service-built", "part-unit": // together the recipe `test`
 		case "part-rest":
 			checks = append(checks, dependencies[name]...)
 			beside := sideBySide.FindSubmatch(justfile)
@@ -88,7 +89,7 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 			checks = append(checks, name)
 		}
 	}
-	require.Subset(t, parts, []string{"part-service", "part-unit", "part-takeover", "part-ui"})
+	require.Subset(t, parts, []string{"part-build", "part-service-built", "part-unit", "part-takeover", "part-ui"})
 	require.ElementsMatch(t, slices.Compact(slices.Sorted(slices.Values(parts))), parts, "a part runs twice")
 	checks = append(checks, "test")
 	require.Equal(t, []string{"just", "vulncheck"}, recipes["vulncheck"].Command)
@@ -96,8 +97,7 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 	require.ElementsMatch(t, dependencies["check-sandbox"], checks)
 }
 
-// part-service-built runs the program part-build left (B168). No part of the recipe needs another until
-// the API takes `needs`: what the two recipes of the justfile do is held here already.
+// part-service-built runs the program part-build left (B168).
 func TestPartBuildBuildsWhatPartServiceBuiltRuns(t *testing.T) {
 	read, err := os.ReadFile("../../justfile")
 	require.NoError(t, err)
@@ -106,6 +106,14 @@ func TestPartBuildBuildsWhatPartServiceBuiltRuns(t *testing.T) {
 	require.Contains(t, justfile, `part-service-built binary="/opt/builder/inputs/build/sandbox/service.test":`)
 	require.Contains(t, body(t, justfile, "part-service-built"), `hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json`)
 	require.NotContains(t, body(t, justfile, "part-service-built"), "go test")
+
+	parts := map[string]api.RecipePart{}
+	for _, part := range declaredRecipes(t)["check"].Parts {
+		parts[part.Name] = part
+	}
+	require.Equal(t, []string{"sandbox/service.test"}, parts["build"].Outputs, "what part-service-built finds below inputs/build")
+	require.Equal(t, []string{"just", "part-service-built"}, parts["service"].Command)
+	require.Equal(t, []string{"build"}, parts["service"].Needs)
 }
 
 // go test -c runs no vet: the lint beside the build does, on the test files too. The linter is run as the

@@ -8,4 +8,5 @@ hack/shard-tests.sh
 hack/service-inputs
 docs/cli.md
 deploy/prometheus/alerts.yml
+internal/agent/protocol/protocol.go
 internal/service/...
