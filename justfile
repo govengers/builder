@@ -18,7 +18,7 @@ coverage_threshold := "80"
 coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/testissuer/|/internal/testprocess/|/internal/runner/runnertest/|/test/|/pkg/"
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
-e2e_inputs := "test/e2e"
+e2e_inputs := "test/e2e hack/e2e-suite.sh"
 # The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
 # harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
 browser_specs := "ui/e2e"
@@ -248,10 +248,17 @@ test-kubernetes-standbys *flags:
     BUILDER_KIND_STANDBYS=1 go test -tags kubernetes -count=1 -timeout 35m -run Standbys {{flags}} ./test/kubernetes/...
 
 # Coverage-instrumented server and compiled suite, equal bytes for equal code in the same directory: their hash says whether
-# the suite has anything new to test (TST-015). Without -trimpath, so they share the build cache with vet, lint and the tests
+# the suite has anything new to test (TST-015). Without -trimpath, so they share the build cache with vet, lint and the tests.
+# The server, whose coverage build shares little with the rest, is built beside the others (hack/side-by-side.sh): a
+# failed build of either fails the recipe, its output in a block of its own
 e2e-build:
     mkdir -p sandbox/e2e-build
+    JUST="{{just_executable()}}" hack/side-by-side.sh _e2e-server _e2e-programs
+
+_e2e-server:
     go build -cover -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
+
+_e2e-programs:
     go test -c -tags e2e -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
     go build -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
     go build -buildvcs=false -o sandbox/e2e-build/fakeengine ./test/fakeengine
@@ -260,10 +267,11 @@ e2e-build:
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
 test-e2e-all *flags: e2e-build (_e2e-suite flags)
 
-# The end-to-end suite against the server e2e-build built: test-e2e-all and test-e2e build once, then run it
+# The end-to-end suite against the server e2e-build built: test-e2e-all and test-e2e build once, then run it. flags
+# are go test's test flags (-run, -skip, -parallel, ...), which hack/e2e-suite.sh gives to the test binary
 _e2e-suite flags="" report="e2e":
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
-    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder E2E_FAKEENGINE={{justfile_directory()}}/sandbox/e2e-build/fakeengine GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/{{report}}.json -- -tags e2e -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
+    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder E2E_FAKEENGINE={{justfile_directory()}}/sandbox/e2e-build/fakeengine GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/{{report}}.json --raw-command -- hack/e2e-suite.sh {{justfile_directory()}}/sandbox/e2e-build/e2e.test {{flags}}
     go tool covdata percent -i=sandbox/coverage
     "{{just_executable()}}" test-budget sandbox/{{report}}.json
 
@@ -536,6 +544,7 @@ script-test:
     hack/browser-select_test.sh
     hack/shard-tests_test.sh
     hack/side-by-side_test.sh
+    hack/e2e-suite_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-takeover test-typescript ui-e2e vulncheck
