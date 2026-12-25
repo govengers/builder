@@ -15,6 +15,7 @@ const (
 	SummaryRunnerEnded     = "the runner ended"
 	SummaryMemoryMissing   = "the memory evidence is missing"
 	SummaryDiskFull        = "the runner's disk was full during the run"
+	SummaryWorkspacesFull  = "the runner's workspace mount (agent/sandboxes) was full during the run"
 	SummaryEventsLost      = "the runtime's events were lost"
 	SummaryNoExitedReport  = "the runner did not report the command's end"
 	SummaryNoStartReport   = "the runner did not report the command's start"
@@ -44,8 +45,9 @@ type Evidence struct {
 	SlowPath bool
 	// Stopped is an agent that stops while the run executes (B86).
 	Stopped bool
-	// DiskFull is a volume the sandbox writes to that was out of room while the command ran (B179).
-	DiskFull bool
+	// OutOfRoom is the summary of what the sandbox writes to and was out of room while the command
+	// ran (B179), "" for nothing.
+	OutOfRoom string
 }
 
 // Exited is the command's end as the runner reported it.
@@ -64,7 +66,7 @@ type MemoryRead struct {
 
 // Verdict decides a run's outcome from its evidence by B88's rule: nothing the sandbox prints
 // decides, a counter that cannot be read is never green, one precedence names the summary, and
-// a run whose disk was out of room is never red (B179).
+// a run that was out of room to write is never red (B179).
 func Verdict(evidence Evidence) model.Outcome {
 	switch {
 	case evidence.Stopped:
@@ -89,8 +91,8 @@ func Verdict(evidence Evidence) model.Outcome {
 		return errored(summary)
 	}
 	status := evidence.Exited.Status
-	if evidence.DiskFull && (evidence.TimedOut || status != 0) {
-		return errored(SummaryDiskFull)
+	if evidence.OutOfRoom != "" && (evidence.TimedOut || status != 0) {
+		return errored(evidence.OutOfRoom)
 	}
 	if evidence.TimedOut {
 		timedOut := model.TimedOut(evidence.Timeout)

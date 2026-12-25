@@ -374,7 +374,10 @@ func TestABuildOnAFullDiskIsNoCompileFailure(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(outputs, units.ReportName), []byte(test.report), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(outputs, units.StepsName), []byte(`{}`), 0o600))
 		exited := 0
-		result := &execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs, DiskFull: test.full}
+		result := &execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs}
+		if test.full {
+			result.OutOfRoom = execute.SummaryDiskFull
+		}
 
 		results, refused := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), result, test.candidates...)
 
