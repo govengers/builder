@@ -5,8 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/govengers/builder/internal/git"
@@ -19,29 +20,67 @@ const defaultConnectTimeout = 5 * time.Second
 // TCP connection and the TLS handshake are done. The line is git's own (http.c), not curl's.
 const requestSent = "=> Send header"
 
-// sendConnected runs git push and ends it where no request of it went out within bound, which
-// git itself bounds only by the kernel's connect (about 2 minutes) and curl's handshake (5
-// minutes): a new git draws a new connection, past a pod that is gone (B181). Nothing was sent
-// then. The failure is errSilent, which the push tries again. trace is git's file; it holds
-// request headers, the credential redacted by git, and lies in the push's scratch directory.
-func sendConnected(ctx context.Context, invocation git.Invocation, trace string, bound time.Duration) error {
-	if err := os.Remove(trace); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("push: the trace of an earlier attempt: %w", err)
+// sendConnected runs git push and ends it where no request of it went out within bound of
+// curl's first word, which git itself bounds only by the kernel's connect (about 2 minutes) and
+// curl's handshake (5 minutes): a new git draws a new connection, past a pod that is gone
+// (B181). Nothing was sent then. The failure is errSilent, which the push tries again. A git
+// that writes no trace is never ended.
+//
+// The trace holds request headers, and not every git redacts the credential in every one (the
+// HTTP/2 lines of a newer curl), so it goes through a pipe that is read for the one line and
+// kept nowhere: no file, no error, no log.
+func sendConnected(ctx context.Context, invocation git.Invocation, bound time.Duration) error {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("push: a pipe for git's trace: %w", err)
 	}
+	invocation.ExtraFiles = []*os.File{writer} // git's descriptor 3
 	invocation.Environment = append(invocation.Environment[:len(invocation.Environment):len(invocation.Environment)],
-		"GIT_TRACE_CURL="+trace, "GIT_TRACE_CURL_NO_DATA=1")
+		"GIT_TRACE_CURL=3", "GIT_TRACE_CURL_NO_DATA=1")
 	sending, end := context.WithCancelCause(ctx)
 	defer end(nil)
 	unconnected := fmt.Errorf("push: no connection within %s: %w", bound, errSilent)
-	due := time.AfterFunc(bound, func() {
-		if written, err := os.ReadFile(filepath.Clean(trace)); err == nil && !bytes.Contains(written, []byte(requestSent)) {
-			end(unconnected)
-		}
-	})
-	defer due.Stop()
-	_, err := git.Run(sending, invocation)
+	var watching sync.WaitGroup
+	watching.Go(func() { watchForRequest(reader, bound, func() { end(unconnected) }) })
+	_, err = git.Run(sending, invocation)
+	// git has ended: closing both ends ends the watch, also where a helper that escaped git's
+	// process group still holds the pipe
+	_ = writer.Close()
+	_ = reader.Close()
+	watching.Wait()
 	if err != nil && errors.Is(context.Cause(sending), unconnected) {
 		return unconnected
 	}
 	return err
+}
+
+// watchForRequest drains trace, so git never waits on a full pipe, and calls late when bound
+// passed since the first of it without a request sent.
+func watchForRequest(trace io.Reader, bound time.Duration, late func()) {
+	var due *time.Timer
+	var tail []byte // the end of what was read, where the line may have begun
+	buffer := make([]byte, 4096)
+	sent := false
+	for {
+		read, err := trace.Read(buffer)
+		if read > 0 && !sent {
+			if due == nil {
+				due = time.AfterFunc(bound, late)
+			}
+			tail = append(tail, buffer[:read]...)
+			if bytes.Contains(tail, []byte(requestSent)) {
+				sent = true
+				due.Stop()
+				tail = nil
+			} else {
+				tail = tail[:copy(tail, tail[max(0, len(tail)-len(requestSent)+1):])]
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if due != nil {
+		due.Stop()
+	}
 }

@@ -1,12 +1,17 @@
 package push_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/pem"
+	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,4 +107,109 @@ func TestPushStartsGitAgainWhereItsConnectionHangs(t *testing.T) {
 	assert.Less(t, time.Since(began), 20*time.Second, "not the 300 s of the handshake")
 	_, kept := listener.connections()
 	assert.Equal(t, 2, kept, "both hung connections were given up")
+}
+
+// A server that answers late, its connection standing, gets one git push (B181).
+func TestPushLetsASlowServerAnswer(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemoteWith(t, "sha1", func(handler http.Handler) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			time.Sleep(1500 * time.Millisecond)
+			handler.ServeHTTP(writer, request)
+		}))
+	})
+	repository := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+	recorded := recordGitArguments(t)
+	pusher, err := push.New(&push.Options{InitialBackoff: time.Millisecond, ConnectTimeout: 500 * time.Millisecond})
+	require.NoError(t, err)
+
+	_, err = pusher.Push(t.Context(), repository.root, taken, remote.target())
+
+	require.NoError(t, err)
+	arguments, err := os.ReadFile(filepath.Clean(recorded))
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(arguments), "push --quiet"), string(arguments))
+}
+
+// Over HTTP/2 a newer curl writes the credential into its trace in clear with some versions of
+// git: nothing of it reaches the disk or an error.
+func TestPushKeepsItsTokenOutOfFilesAndErrorsOverHTTP2(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused %t", refused), func(t *testing.T) {
+			isolateGit(t)
+			temporary := t.TempDir()
+			var secrets []string
+			var protocols, leaked sync.Map
+			remote := newGitRemoteWith(t, "sha1", func(handler http.Handler) *httptest.Server {
+				server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					protocols.Store(request.Proto, true)
+					for _, file := range filesHolding(temporary, secrets) { // while git runs
+						leaked.Store(file, true)
+					}
+					handler.ServeHTTP(writer, request)
+				}))
+				server.EnableHTTP2 = true
+				server.StartTLS()
+				return server
+			})
+			authority := filepath.Join(t.TempDir(), "authority.pem")
+			certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: remote.server.Certificate().Raw})
+			require.NoError(t, os.WriteFile(authority, certificate, 0o600))
+			t.Setenv("GIT_SSL_CAINFO", authority)
+			remote.refuseTokenAtPack = refused
+			target := remote.target()
+			secrets = []string{target.PushToken, base64.StdEncoding.EncodeToString([]byte(target.RunID + ":" + target.PushToken))}
+			repository := newCallerRepository(t)
+			taken, err := snapshot.Take(t.Context(), repository.root)
+			require.NoError(t, err)
+			t.Setenv("TMPDIR", temporary) // the push's scratch directory
+
+			_, err = newPusher(t).Push(t.Context(), repository.root, taken, target)
+
+			if refused {
+				require.ErrorIs(t, err, push.ErrTokenRefused)
+				for _, secret := range secrets {
+					assert.NotContains(t, err.Error(), secret)
+				}
+				assert.NotContains(t, err.Error(), "Send header")
+			} else {
+				require.NoError(t, err)
+			}
+			_, spoken := protocols.Load("HTTP/2.0")
+			assert.True(t, spoken, "git spoke HTTP/2")
+			leaked.Range(func(file, _ any) bool {
+				t.Errorf("%s holds the credential", file)
+				return true
+			})
+			assert.Empty(t, filesHolding(temporary, secrets))
+		})
+	}
+}
+
+// filesHolding are the files under directory that hold one of the secrets.
+func filesHolding(directory string, secrets []string) []string {
+	var holding []string
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	_ = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.Type().IsRegular() {
+			return nil //nolint:nilerr // a file that is gone meanwhile holds nothing
+		}
+		content, err := root.ReadFile(path)
+		if err != nil {
+			return nil //nolint:nilerr // as above
+		}
+		for _, secret := range secrets {
+			if bytes.Contains(content, []byte(secret)) {
+				holding = append(holding, path)
+			}
+		}
+		return nil
+	})
+	return holding
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type Invocation struct {
 	Environment []string
 	// Stdin is git's standard input; nil is none.
 	Stdin io.Reader
+	// ExtraFiles are git's descriptors 3 and up, which its helpers inherit.
+	ExtraFiles []*os.File
 	// MaximumOutputBytes bounds git's standard output and standard error each; crossing it kills
 	// git and fails the run. Zero leaves standard output unbounded and standard error at 1 MiB.
 	MaximumOutputBytes int
@@ -57,6 +60,7 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	command.Dir = invocation.Directory
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
+	command.ExtraFiles = invocation.ExtraFiles
 	command.WaitDelay = waitDelay
 	group := &process.Group{}
 	group.Starts(command)

@@ -215,9 +215,9 @@ func (s pushSession) send(ctx context.Context, commit string) error {
 		Arguments:   []string{"push", "--quiet", "--no-verify", s.remote, commit + ":refs/runs/" + s.target.RunID},
 		Environment: s.environment(),
 	}
-	trace, bound := filepath.Join(s.scratch, "trace"), s.pusher.connectTimeout
+	bound := s.pusher.connectTimeout
 	return s.retrying(ctx, func() error {
-		err := sendConnected(ctx, invocation, trace, bound)
+		err := sendConnected(ctx, invocation, bound)
 		if errors.Is(err, errSilent) {
 			bound *= 2 // a connection that is only slow gets through, later
 		}

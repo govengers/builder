@@ -1,37 +1,50 @@
 package push
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"io"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
-	"github.com/govengers/builder/internal/git"
 )
 
-// The trace the push watches git with holds the request's headers: git writes the credential
-// redacted, which this holds it to.
-func TestGitsTraceHoldsNoCredential(t *testing.T) {
-	server := httptest.NewServer(http.NotFoundHandler())
-	t.Cleanup(server.Close)
-	scratch := t.TempDir()
-	target := Target{RunID: "run", PushToken: "the-push-token"}
-	trace := filepath.Join(scratch, "trace")
+// The watch ends a push only where curl said something and no request went out within the bound
+// of its first word.
+func TestTheWatchOfGitsTrace(t *testing.T) {
+	const info, sent = "== Info:   Trying 192.0.2.1:443...\n", "=> Send header: GET /x HTTP/1.1\n"
+	testCases := []struct {
+		name   string
+		writes []string
+		late   bool
+	}{
+		{name: "a git that says nothing is never ended"},
+		{name: "a connection that hangs is late", writes: []string{info}, late: true},
+		{name: "a request that went out is not", writes: []string{info, sent}},
+		{name: "a line in two pieces counts", writes: []string{info + "=> Se", "nd header: GET\n"}},
+		{name: "a line after much else counts", writes: []string{strings.Repeat(info, 500), sent}},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				late := false
+				watched := make(chan struct{})
+				go func() {
+					defer close(watched)
+					watchForRequest(reader, 5*time.Second, func() { late = true })
+				}()
+				for _, written := range testCase.writes {
+					_, _ = io.WriteString(writer, written)
+				}
 
-	_, err := git.Run(t.Context(), git.Invocation{
-		Directory:   scratch,
-		Arguments:   []string{"ls-remote", server.URL + "/project.git"},
-		Environment: append(pushEnvironment(scratch, target), "GIT_DIR=", "GIT_TRACE_CURL="+trace, "GIT_TRACE_CURL_NO_DATA=1"),
-	})
+				time.Sleep(time.Minute)
 
-	require.Error(t, err)
-	written, err := os.ReadFile(filepath.Clean(trace))
-	require.NoError(t, err)
-	assert.Contains(t, string(written), requestSent)
-	assert.Contains(t, string(written), "Authorization: Basic <redacted>")
-	assert.NotContains(t, string(written), basicCredential(target))
+				assert.Equal(t, testCase.late, late)
+				_ = writer.Close()
+				<-watched
+			})
+		})
+	}
 }
