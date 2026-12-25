@@ -15,7 +15,8 @@ import (
 
 // A job that met a full disk says so only by its exit status, which reads as `red`: a wrong
 // verdict where the disk was filled by another run, or by anything else on the volume (B179). So
-// the agent looks at its volumes while a command runs.
+// the agent looks at its volumes while a command runs. The sandboxes' directories may be a mount
+// of their own, a memory disk to keep the builds' writes off the disk, which fills by itself.
 const (
 	// diskLook is how often: a look is one statfs.
 	diskLook = time.Second
@@ -43,10 +44,18 @@ func (e *Executor) watchedVolumes() []string {
 	return volumes
 }
 
+// sandboxesDirectory holds the directory of each sandbox, its workspace among them. It is no volume
+// of watchedVolumes: what is free on a mount there says nothing about the disk.
+func (e *Executor) sandboxesDirectory() string {
+	return filepath.Join(e.options.DataDirectory, "agent", "sandboxes")
+}
+
 // diskWatch is the looks at one command's volumes, made by a goroutine of their own so that a
 // look that hangs holds nobody up.
 type diskWatch struct {
-	full   atomic.Bool
+	// whether a volume, and the sandboxes' directory, were out of room at any look
+	volumeFull, workspacesFull atomic.Bool
+
 	last   chan struct{} // closed to ask for a last look and the watch's end
 	looked chan struct{} // closed after that look
 	end    func()        // ends the watch without waiting; any number of times
@@ -56,15 +65,19 @@ type diskWatch struct {
 // look, or when ctx ends or the look takes longer than diskLookBound. A volume that cannot be
 // looked at says nothing.
 func (e *Executor) watchDisks(ctx context.Context) *diskWatch {
-	volumes := e.watchedVolumes()
+	volumes, workspaces := e.watchedVolumes(), e.sandboxesDirectory()
 	watch := &diskWatch{last: make(chan struct{}), looked: make(chan struct{})}
 	watch.end = sync.OnceFunc(func() { close(watch.last) })
 	first := make(chan struct{})
+	lookAt := func(directory string, full *atomic.Bool) {
+		if space, err := e.options.spaceOf(directory); err == nil && outOfRoom(space) {
+			full.Store(true)
+		}
+	}
 	look := func() {
+		lookAt(workspaces, &watch.workspacesFull)
 		for _, volume := range volumes {
-			if space, err := e.options.spaceOf(volume); err == nil && outOfRoom(space) {
-				watch.full.Store(true)
-			}
+			lookAt(volume, &watch.volumeFull)
 		}
 	}
 	go func() {
@@ -93,11 +106,19 @@ func (e *Executor) watchDisks(ctx context.Context) *diskWatch {
 	return watch
 }
 
-// wasFull ends the watch with one more look and says whether a volume was out of room at any.
-func (w *diskWatch) wasFull(ctx context.Context) bool {
+// wasFull ends the watch with one more look and answers the summary of what was out of room at
+// any, "" for nothing. A volume goes first: without a mount of their own the sandboxes' directories
+// lie on the agent's volume and are full only with it.
+func (w *diskWatch) wasFull(ctx context.Context) string {
 	w.end()
 	awaitLook(ctx, w.looked)
-	return w.full.Load()
+	switch {
+	case w.volumeFull.Load():
+		return SummaryDiskFull
+	case w.workspacesFull.Load():
+		return SummaryWorkspacesFull
+	}
+	return ""
 }
 
 func awaitLook(ctx context.Context, looked <-chan struct{}) {

@@ -133,10 +133,10 @@ func TestAPartsDeclaredOutputsArePut(t *testing.T) {
 	// an output missing after a full disk may be the disk's doing: never red (B179)
 	files.err = nil
 	full := ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1"})
-	full.DiskFull = true
+	full.OutOfRoom = execute.SummaryWorkspacesFull
 	_, outcome = agent.PartFiles(t.Context(), executions, declares, full)
 	require.NotNil(t, outcome)
-	assert.Equal(t, protocol.Outcome{Verdict: "errored", Summary: execute.SummaryDiskFull}, *outcome)
+	assert.Equal(t, protocol.Outcome{Verdict: "errored", Summary: execute.SummaryWorkspacesFull}, *outcome)
 }
 
 // The closing part's inputs are fetched by their hashes and placed under their names; one the
