@@ -591,14 +591,14 @@ message), is used; anything else is ignored, so no commit of the repository's hi
 uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log, or a log housekeeping pruned, B75) is
-  final: the CLI reports its reason and exits 4. A server that says nothing for 5 s is pinged; a
-  connection that gives no sign of life for 15 s (no data, no ping, no pong), as to a dead or
-  frozen server, or that dropped, is resumed at the offset reached, within the bounds of "Exit
-  codes". The 15 s count once a ping of the CLI was answered in this follow: the way to the server
-  has to pass pings and pongs end to end for the fast bound, and until one came a connection has
-  75 s. The time a stopped terminal or a full pipe holds the CLI's output is no silence. The CLI
-  sends pongs of its own every 5 s, so that the server keeps the connection while the output
-  blocks, in one long write or in many short ones.
+  final: the CLI reports its reason and exits 4. A server that says nothing for 5 s is pinged, and
+  until a ping was answered in this follow it is pinged every 5 s whatever it says; a connection that gives no sign of
+  life for 15 s (no data, no ping, no pong), as to a dead or frozen server, or that dropped, is
+  resumed at the offset reached, within the bounds of "Exit codes". The 15 s count once a ping of
+  the CLI was answered in this follow: the way to the server has to pass pings and pongs end to end
+  for the fast bound, and until one came a connection has 75 s. The time a stopped terminal or a
+  full pipe holds the CLI's output is no silence. The CLI sends pongs of its own every 5 s, so that
+  the server keeps the connection while the output blocks, in one long write or in many short ones.
 
 ## `builder api`: every route of the API
 

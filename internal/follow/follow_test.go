@@ -1257,6 +1257,114 @@ func TestFollowRemembersAPongAcrossConnections(t *testing.T) {
 	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 3*idleTimeout, "not the 5 times of a way that passes no pongs")
 }
 
+// A log that writes without a pause of a third of the idle timeout is never quiet enough to be
+// asked, so each connection is asked that long after it opened all the same: the pong binds it to
+// the idle timeout although none of this follow was answered before (the first drops unread). Once
+// its server falls silent it is given up after that, not five times later.
+func TestFollowBindsABusyConnectionToTheIdleTimeout(t *testing.T) {
+	t.Parallel()
+	for name, lost := range map[string]int64{"the first pong arrives": 0, "the first pong is lost": 1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			followBusyThenSilent(t, lost)
+		})
+	}
+}
+
+// followBusyThenSilent follows a log that is busy for two idle timeouts and then silent, from a
+// server that answers no ping of the first lost ones.
+func followBusyThenSilent(t *testing.T, lost int64) {
+	const idleTimeout = time.Second
+	var pings, pingsWhileBusy atomic.Int64
+	var silentSince atomic.Int64
+	redialed := make(chan time.Time, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
+		switch attempt {
+		case 0:
+			_ = connection.UnderlyingConn().Close()
+		case 1:
+			var silent atomic.Bool
+			connection.SetPingHandler(func(data string) error {
+				if pings.Add(1) <= lost || silent.Load() {
+					return nil
+				}
+				return connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+			})
+			gone := make(chan struct{})
+			go func() { waitForClient(connection); close(gone) }()
+			for range 20 {
+				sendBinary(t, connection, "x")
+				time.Sleep(idleTimeout / 10)
+			}
+			pingsWhileBusy.Store(pings.Load())
+			silent.Store(true)
+			silentSince.Store(time.Now().UnixNano())
+			<-gone
+		default:
+			redialed <- time.Now()
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: offset})
+		}
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 4, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.LessOrEqual(t, pingsWhileBusy.Load(), lost+2, "once a pong is seen, data puts the next ping off")
+	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 2*idleTimeout, "not the 5 times of a way that passes no pongs")
+}
+
+// On a way that passes no pongs a busy log is asked again and again, a third of the idle timeout
+// apart and not at every frame.
+func TestFollowAsksAgainEveryThirdWhileNoPingIsAnswered(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = time.Second
+	asked := make(chan int64, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		var pings atomic.Int64
+		connection.SetPingHandler(func(string) error { pings.Add(1); return nil })
+		gone := make(chan struct{})
+		go func() { waitForClient(connection); close(gone) }()
+		for range 20 {
+			sendBinary(t, connection, "x")
+			time.Sleep(idleTimeout / 10)
+		}
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 20})
+		<-gone
+		asked <- pings.Load()
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	pings := <-asked
+	require.GreaterOrEqual(t, pings, int64(2), "asked once only")
+	require.LessOrEqual(t, pings, int64(9), "asked at every frame")
+}
+
+// A server done with a short log closes without reading on, and what reaches it then resets the
+// connection, what the reader has yet to take with it: a connection that young is not pinged.
+func TestFollowDoesNotPingAConnectionAsItOpens(t *testing.T) {
+	t.Parallel()
+	read := make(chan int, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		pings := 0
+		connection.SetPingHandler(func(string) error { pings++; return nil })
+		sendBinary(t, connection, "x")
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 1})
+		waitForClient(connection) // whatever the follower sent before its close is read by now
+		read <- pings
+	})
+
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Zero(t, <-read)
+}
+
 // The handshake of a log says the release of the CLI, as its other requests do.
 func TestFollowNamesItsReleaseInTheHandshake(t *testing.T) {
 	t.Parallel()
