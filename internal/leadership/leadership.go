@@ -340,7 +340,7 @@ func (l *Leader) openLock(ctx context.Context) (*lockSession, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errNoDatabase, err)
 	}
-	err = session.run(ctx, func(connection *pgx.Conn) error {
+	err = session.ask(ctx, func(connection *pgx.Conn) error {
 		settings, err := l.options.Repository.Settings(ctx, connection)
 		if err != nil {
 			return err
@@ -518,13 +518,8 @@ func (l *Leader) raise(ctx context.Context, session *lockSession, again bool) (i
 func (l *Leader) beforeRaise(ctx context.Context, session *lockSession, again bool, work func(ctx context.Context, connection *pgx.Conn) error) error {
 	bounded, release := session.bound(ctx)
 	defer release()
-	broken := false
-	err := session.run(bounded, func(connection *pgx.Conn) error {
-		err := work(bounded, connection)
-		broken = connection.IsClosed()
-		return err
-	})
-	unanswered := broken || session.givenUp() || errors.Is(err, errLockSessionGone) || errors.Is(err, database.ErrCommitUnconfirmed)
+	err := session.ask(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
+	unanswered := errors.Is(err, errNoDatabase) || session.givenUp() || errors.Is(err, database.ErrCommitUnconfirmed)
 	if err != nil && again && unanswered && ctx.Err() == nil && !errors.Is(err, ErrForeignInstallation) {
 		return fmt.Errorf("%w: %w", errRaiseLost, err)
 	}
@@ -782,7 +777,8 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	l.takeover.done(ctx, stepWire)
 	fenced, release, generation := l.Fence(ctx)
 	defer release()
-	bounded, cancel := context.WithTimeout(fenced, resumeAttemptTimeout)
+	// no deadline: establishing commits, and a commit keeps its time
+	bounded, cancel := database.BoundContext(fenced, resumeAttemptTimeout)
 	defer cancel()
 	var err error
 	if hooks.Establish != nil {

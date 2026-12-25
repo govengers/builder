@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 )
@@ -39,7 +40,7 @@ type CatchUpRemote interface {
 
 // CatchUpRecord is the record a new leader catches up with.
 type CatchUpRecord interface {
-	KeptPushes(ctx context.Context) ([]repository.KeptPush, error)
+	KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error)
 	PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error)
 	PushedPackChunk(ctx context.Context, receive uuid.UUID, number int) ([]byte, error)
 }
@@ -67,6 +68,9 @@ const (
 	catchUpProjectBound = 2 * time.Minute
 	catchUpReplayBound  = time.Minute
 	catchUpProofBound   = 30 * time.Second
+	// catchUpLoadBound bounds each page of the reads of what a former leader left, the kept pushes
+	// and the open runs. Every project is closed until they have answered.
+	catchUpLoadBound = 30 * time.Second
 	// catchUpSourceBound bounds one source for one project.
 	catchUpSourceBound = 30 * time.Second
 	// catchUpLostAfter is how long after the catch-up began a run without proof is lost, whatever
@@ -98,7 +102,8 @@ type CatchUpOptions struct {
 	// PassBound bounds one pass over one project, ReplayBound one replay, ProofBound another proof
 	// and SourceBound one source; 2 minutes, 1 minute, 30 s and 30 s when zero.
 	PassBound, ReplayBound, ProofBound, SourceBound time.Duration
-	// WithTimeout gives a step's context its bound, context.WithTimeout when nil.
+	// WithTimeout gives a step's context its bound, database.BoundContext when nil: steps commit, and
+	// a commit keeps its time.
 	WithTimeout func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	// Now is the clock of the bound after which a run without proof is lost, time.Now when nil.
 	Now func() time.Time
@@ -139,6 +144,7 @@ type CatchUp struct {
 	former  map[uuid.UUID]bool        // the runs a former leader left that are not let out yet
 	dead    map[uuid.UUID]bool        // the runs found to be over, held back until Forget
 	began   time.Time                 // when the record was read
+	since   time.Time                 // when the first try to read it began
 }
 
 // catchUpBounds are the bounds of one project's steps.
@@ -157,7 +163,7 @@ func NewCatchUp(options *CatchUpOptions) (*CatchUp, error) {
 		now = time.Now
 	}
 	if within == nil {
-		within = context.WithTimeout
+		within = database.BoundContext
 	}
 	if admit == nil {
 		admit = func(uuid.UUID) (func(), bool) { return func() {}, true }
@@ -191,11 +197,11 @@ func (c *CatchUp) register(registerer prometheus.Registerer, namespace string) e
 	}
 	for _, collector := range []prometheus.Collector{
 		gauge("catch_up_closed_projects", "Projects a new leader has had no first pass over yet.", func() float64 { return float64(c.closed()) }),
-		gauge("catch_up_closed_since_timestamp_seconds", "Since when a project is closed, 0 for none.", func() float64 {
-			if c.closed() == 0 {
+		gauge("catch_up_closed_since_timestamp_seconds", "Since when a project is closed, 0 for none; every one is until the record was read.", func() float64 {
+			if c.since.IsZero() || c.loaded && c.closed() == 0 {
 				return 0
 			}
-			return float64(c.began.Unix())
+			return float64(c.since.Unix())
 		}),
 		gauge("catch_up_held_runs", "Runs of a former leader that are not let out yet.", func() float64 { return float64(len(c.former)) }),
 	} {
@@ -253,7 +259,7 @@ func (c *CatchUp) Forget() {
 	if c.cancel != nil {
 		c.cancel()
 	}
-	c.loaded, c.pending, c.former, c.dead, c.began = false, nil, nil, nil, time.Time{}
+	c.loaded, c.pending, c.former, c.dead, c.began, c.since = false, nil, nil, nil, time.Time{}, time.Time{}
 }
 
 // leftBehind is one project's share of the catch-up.
@@ -401,9 +407,12 @@ type catchUpTerm struct {
 // read answers the projects with something left and the leadership they are of, reading what a
 // former leader left once a period.
 func (c *CatchUp) read(ctx context.Context) (map[uuid.UUID]*leftBehind, catchUpTerm, error) {
-	c.mutex.RLock()
+	c.mutex.Lock()
 	period, loaded := c.period, c.loaded
-	c.mutex.RUnlock()
+	if c.since.IsZero() {
+		c.since = c.now()
+	}
+	c.mutex.Unlock()
 	if !loaded {
 		pending, former, err := c.load(ctx)
 		if err != nil {
@@ -421,6 +430,11 @@ func (c *CatchUp) read(ctx context.Context) (map[uuid.UUID]*leftBehind, catchUpT
 	return maps.Clone(c.pending), catchUpTerm{period: period, began: c.began}, nil
 }
 
+// loading is ctx within the bound of one page of load's reads.
+func (c *CatchUp) loading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return c.within(ctx, catchUpLoadBound)
+}
+
 // load reads what a former leader left: the kept pushes and the open runs, by project.
 func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid.UUID]bool, error) {
 	projects := map[uuid.UUID]*leftBehind{}
@@ -430,7 +444,7 @@ func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid
 		}
 		return projects[project]
 	}
-	pushes, err := c.record.KeptPushes(ctx)
+	pushes, err := c.record.KeptPushes(ctx, c.loading)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -439,7 +453,7 @@ func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid
 		shareOf(push.Project).pushes = append(shareOf(push.Project).pushes, push.Run)
 		kept[push.Run] = true
 	}
-	runs, err := c.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+	runs, err := c.runs.InStatesEachPageWithin(ctx, c.loading, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
 	if err != nil {
 		return nil, nil, err
 	}

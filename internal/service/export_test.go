@@ -38,6 +38,17 @@ var ErrDeadlineLost = errDeadlineLost
 // ListsUnitLogs says whether a listing of the owed logs runs or was asked for.
 func (d *Dispatcher) ListsUnitLogs() bool { return d.unitLogs.listing.again(uuid.Nil) != nil }
 
+// OffersInFlight is how many agents the units' source is being asked for.
+func (d *Dispatcher) OffersInFlight() int {
+	agents := d.agents.(*AgentDispatch)
+	agents.mutex.Lock()
+	defer agents.mutex.Unlock()
+	return len(agents.offering)
+}
+
+// Lists says whether a listing of the owed logs runs or was asked for.
+func (s *UnitLogService) Lists() bool { return s.listing.again(uuid.Nil) != nil }
+
 // OnFound calls hook once FollowUnit read the attempt, before it follows the attempt's log.
 func (s *LogService) OnFound(hook func()) { s.found = hook }
 

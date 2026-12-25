@@ -11,7 +11,6 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -33,6 +32,7 @@ type queueUnderTest interface {
 	finish(run uuid.UUID)
 	limit(project string, maximum int) // 0 removes it
 	counts() (executing, waiting int)
+	taken() // returns once what was told the executor is dealt with and what waits was looked at
 }
 
 // executors are both implementations of the order (turns), each with the given slots.
@@ -109,6 +109,8 @@ func (q *schedulerQueue) limit(project string, maximum int) {
 
 func (q *schedulerQueue) counts() (executing, waiting int) { return q.scheduler.Counts() }
 
+func (*schedulerQueue) taken() {} // the scheduler decides inside each call
+
 type dispatchQueue struct {
 	t           *testing.T
 	application *testapplication.Application
@@ -157,6 +159,12 @@ func (q *dispatchQueue) capacity() {
 }
 
 func (q *dispatchQueue) open() { q.capacity() }
+
+func (q *dispatchQueue) taken() {
+	q.t.Helper()
+	q.capacity() // a report of the slots has the waiting runs looked at
+	q.agent.AwaitTaken()
+}
 
 func (q *dispatchQueue) started() uuid.UUID {
 	q.t.Helper()
@@ -208,8 +216,8 @@ func forBothExecutors(t *testing.T, slots int, test func(t *testing.T, queue que
 	}
 }
 
-// requireCounts waits for the runs executing and waiting to settle at the counts and stay there a
-// moment: nothing else starts.
+// requireCounts waits for the runs executing and waiting to settle at the counts, and requires
+// them still once the executor looked again: nothing else starts.
 func requireCounts(t *testing.T, queue queueUnderTest, executing, waiting int) {
 	t.Helper()
 	settled := func() bool {
@@ -217,7 +225,9 @@ func requireCounts(t *testing.T, queue queueUnderTest, executing, waiting int) {
 		return nowExecuting == executing && nowWaiting == waiting
 	}
 	require.Eventually(t, settled, 10*time.Second, 5*time.Millisecond)
-	testwait.Never(t, func() bool { return !settled() }, 200*time.Millisecond, 20*time.Millisecond)
+	queue.taken()
+	executingThen, waitingThen := queue.counts()
+	require.Equal(t, [2]int{executing, waiting}, [2]int{executingThen, waitingThen}, "executing and waiting")
 }
 
 // One project fills every slot and has more waiting: another project's run gets the next free one.

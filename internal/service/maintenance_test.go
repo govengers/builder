@@ -19,7 +19,6 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -344,11 +343,8 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
-	testwait.Never(t, func() bool {
-		run, err := application.Runs.ByID(t.Context(), requested.ID)
-		return err == nil && run.State != model.RunStateWaiting
-	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
-	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)
+	application.Events.AwaitCount(t, "name", "run.expire", 2) // each firing is dealt with
+	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State, "the later deadline decides")
 }
 
 // A body sent as gzip that is no gzip stream is refused 400 once the push holds the repository,

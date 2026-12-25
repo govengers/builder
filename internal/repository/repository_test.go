@@ -379,7 +379,51 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
 		FROM runs, generate_series(1, 2000) WHERE id = $1`, first.ID)
 	require.NoError(t, err)
-	// Every statement of this pool tells the deadline it runs under: 2001 runs, 500 a page, are five.
+	_, err = pool.Exec(t.Context(), `UPDATE runs SET state = 'running', started_at = now(), agent_id = $2, agent_session = gen_random_uuid(),
+		assignment_fence = 1 WHERE id = $1`, first.ID, agentKey(t, repositories)) // the oldest, so on the first page
+	require.NoError(t, err)
+	runs, deadlines := tellingDeadlines(t, pool)
+
+	started := time.Now()
+	open, err := runs.InStatesEachPageWithin(t.Context(), withinPage, model.RunStateQueued, model.RunStateRunning)
+	require.NoError(t, err)
+	require.Len(t, open, 2001) // 500 a page
+	told := deadlines()
+	require.Len(t, told, 6, "one statement a page, and the first page's assignments")
+	require.Equal(t, told[0], told[1], "a page's assignments lie in its bound")
+	requireBoundedEach(t, started, told[1:])
+}
+
+// Each page of the kept pushes gets the bound too, as those of the open runs do.
+func TestEachPageOfTheKeptPushesIsBoundedOnItsOwn(t *testing.T) {
+	t.Parallel()
+	_, pool := testapplication.NewRepositories(t, postgres)
+	_, err := pool.Exec(t.Context(), `
+		INSERT INTO pushed_packs (run_id, project_id, receive_id, tip, tree, parent, chunks, bytes, sha256)
+		SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '', '', '', 1, 1, decode(repeat('00', 32), 'hex')
+		FROM generate_series(1, 1001)`)
+	require.NoError(t, err)
+	runs, deadlines := tellingDeadlines(t, pool)
+
+	started := time.Now()
+	kept, err := runs.KeptPushes(t.Context(), withinPage)
+	require.NoError(t, err)
+	require.Len(t, kept, 1001) // 500 a page
+	told := deadlines()
+	require.Len(t, told, 3, "one statement a page")
+	requireBoundedEach(t, started, told)
+}
+
+const perPage = time.Hour
+
+func withinPage(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, perPage)
+}
+
+// tellingDeadlines are the runs of the pool's database, and what answers the deadline each of their
+// statements ran under.
+func tellingDeadlines(t *testing.T, pool *pgxpool.Pool) (runs *repository.RunRepository, told func() []time.Time) {
+	t.Helper()
 	var mutex sync.Mutex
 	var deadlines []time.Time
 	configuration := pool.Config().Copy()
@@ -395,18 +439,20 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 	t.Cleanup(bounded.Close)
 	audit, err := postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: bounded})
 	require.NoError(t, err)
-	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: bounded, Auditor: audit})
+	runs, err = repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: bounded, Auditor: audit})
 	require.NoError(t, err)
+	return runs, func() []time.Time {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return slices.Clone(deadlines)
+	}
+}
 
-	const perPage = time.Hour
-	started := time.Now()
-	open, err := runs.InStatesEachPageWithin(t.Context(), perPage, model.RunStateQueued)
+// requireBoundedEach requires the pages of a read that began at started and has ended to have had
+// perPage each, from their own start.
+func requireBoundedEach(t *testing.T, started time.Time, deadlines []time.Time) {
+	t.Helper()
 	ended := time.Now()
-	require.NoError(t, err)
-	require.Len(t, open, 2001)
-	mutex.Lock()
-	defer mutex.Unlock()
-	require.Len(t, deadlines, 5, "one statement a page")
 	for page, deadline := range deadlines {
 		require.False(t, deadline.Before(started.Add(perPage)), "page %d is bounded by the bound from its start", page)
 		require.False(t, deadline.After(ended.Add(perPage)), "page %d is bounded by the bound from its start", page)

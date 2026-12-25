@@ -535,11 +535,14 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
 	defer cancel()
 	// The count's context keeps the caller's deadline when that comes first: comparing the two
-	// says which one bounds the count, with no clock read of its own between them.
+	// says which one bounds the count, with no clock read of its own between them. A caller
+	// bounded without a deadline (database.BoundContext) is first when it ran out before the
+	// count's timeout had passed.
 	own, _ := bounded.Deadline()
 	caller, hasCaller := ctx.Deadline()
 	callerFirst := hasCaller && own.Equal(caller)
 	totals, err := count(bounded)
+	callerFirst = callerFirst || errors.Is(ctx.Err(), context.DeadlineExceeded) && time.Since(started) < s.countTimeout
 	switch {
 	case model.Refused(err):
 		wideevent.FromContext(ctx).String("tree.count", "cut")
@@ -601,9 +604,9 @@ func (s *RunService) AdoptRunningAssignments(ctx context.Context) (int64, error)
 }
 
 // InStatesEachPageWithin answers the runs in the states, oldest first, each page of the read
-// within perPage.
-func (s *RunService) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
-	return s.runs.InStatesEachPageWithin(ctx, perPage, states...)
+// within a bound of its own.
+func (s *RunService) InStatesEachPageWithin(ctx context.Context, page repository.PageBound, states ...model.RunState) ([]model.Run, error) {
+	return s.runs.InStatesEachPageWithin(ctx, page, states...)
 }
 
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an

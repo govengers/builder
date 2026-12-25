@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 )
@@ -31,20 +34,22 @@ type stepClock struct {
 	now   atomic.Int64 // how much time has passed; it moves under the mutex
 	mutex sync.Mutex
 	open  map[*boundContext]struct{}
+	turns map[string]int // how often each function asked for a bound
 }
 
 // catchUpClock is the clock of a catch-up with these options; it holds each step to the bound they
-// name, or to the default.
+// name, or to the default, and each call of the repository and the record they name to some bound.
 func catchUpClock(t *testing.T, options *service.CatchUpOptions) *stepClock {
 	t.Helper()
 	pass, replay := cmp.Or(options.PassBound, 2*time.Minute), cmp.Or(options.ReplayBound, time.Minute)
 	proof, source := cmp.Or(options.ProofBound, 30*time.Second), cmp.Or(options.SourceBound, 30*time.Second)
 	clock := &stepClock{t: t, bounds: map[string]time.Duration{
-		"passes": pass, "pass": pass, "replay": replay, "lastReplay": replay, "ask": source,
+		"loading": 30 * time.Second, "passes": pass, "pass": pass, "replay": replay, "lastReplay": replay, "ask": source,
 		"proveRuns": proof, "bring": proof, "brought": proof, "markHere": proof, "letOutOne": proof, "current": proof,
 		"lastHeader": proof, "lastProof": proof, "ownRef": proof, "lose": proof, "end": proof,
 	}}
 	options.WithTimeout = clock.withTimeout
+	allBounded(t, options)
 	return clock
 }
 
@@ -53,6 +58,9 @@ type boundContext struct {
 	context.Context //nolint:containedctx // it is a context: the parent's values
 
 	clock *stepClock
+	step  string // the function that asked for it, for the turn-th time
+	turn  int
+	place string // and where: file and line
 	ends  time.Duration
 	done  chan struct{}
 
@@ -74,14 +82,18 @@ func (b *boundContext) Deadline() (time.Time, bool) {
 type nearestBound struct{}
 
 // boundOf is the bound that ends ctx, nil when none does. A context detached from its bound
-// (context.WithoutCancel) still answers the key, but has no deadline.
+// (context.WithoutCancel) still answers the key, whatever deadline it got since. Only its name
+// tells: the contexts' names give the way up to the first that is not the standard library's.
 func boundOf(ctx context.Context) *boundContext {
-	if _, bounded := ctx.Deadline(); !bounded {
+	bound, _ := ctx.Value(nearestBound{}).(*boundContext)
+	if bound == nil || strings.Contains(fmt.Sprint(ctx), ".WithoutCancel") {
 		return nil
 	}
-	bound, _ := ctx.Value(nearestBound{}).(*boundContext)
 	return bound
 }
+
+// String keeps the name of a context to the way up to its nearest bound.
+func (b *boundContext) String() string { return "bound" }
 
 func (b *boundContext) Value(key any) any {
 	if key == (nearestBound{}) {
@@ -125,16 +137,17 @@ func (b *boundContext) end(err error) {
 
 // withTimeout is the WithTimeout of the options of a catch-up or an intake.
 func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
-	step := boundedStep()
+	step, place := boundedStep()
 	if wanted, known := c.bounds[step]; !known || bound != wanted {
 		c.t.Errorf("%s bounds its step by %s, want %s (0s: no bound known of it)", step, bound, wanted)
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	bounded := &boundContext{Context: parent, clock: c, ends: c.at() + bound, done: make(chan struct{})}
 	if c.open == nil {
-		c.open = map[*boundContext]struct{}{}
+		c.open, c.turns = map[*boundContext]struct{}{}, map[string]int{}
 	}
+	c.turns[step]++
+	bounded := &boundContext{Context: parent, clock: c, step: step, turn: c.turns[step], place: place, ends: c.at() + bound, done: make(chan struct{})}
 	c.open[bounded] = struct{}{}
 	stop := context.AfterFunc(parent, func() { bounded.end(endedAbove(parent)) })
 	if bounded.Err() == nil && bound <= 0 {
@@ -149,17 +162,17 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 	}
 }
 
-// boundedStep is the name of the server's function that asks for a bound.
-func boundedStep() string {
+// boundedStep is the name of the server's function that asks for a bound, and the place it does so.
+func boundedStep() (name, place string) {
 	callers := make([]uintptr, 16)
 	frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers)])
 	for {
 		frame, more := frames.Next()
 		if !strings.HasSuffix(frame.File, "_test.go") && strings.Contains(frame.Function, "/internal/service.") {
-			return frame.Function[strings.LastIndex(frame.Function, ".")+1:]
+			return frame.Function[strings.LastIndex(frame.Function, ".")+1:], fmt.Sprintf("%s:%d", filepath.Base(frame.File), frame.Line)
 		}
 		if !more {
-			return "nobody"
+			return "nobody", ""
 		}
 	}
 }
@@ -267,7 +280,11 @@ func TestTheClocksBoundsHaveADeadlineAndLetGo(t *testing.T) {
 	detached := context.WithoutCancel(bounded)
 	cancellable, cancelIt := context.WithCancel(detached)
 	defer cancelIt()
-	for name, parent := range map[string]context.Context{"detached": detached, "detached, with a cancel": cancellable} {
+	limited, cancelLimited := context.WithTimeout(detached, 10*time.Minute)
+	defer cancelLimited()
+	for name, parent := range map[string]context.Context{
+		"detached": detached, "detached, with a cancel": cancellable, "detached, with a time of its own": limited,
+	} {
 		own, cancelOwn := clock.withTimeout(parent, time.Hour)
 		require.NoError(t, own.Err(), name)
 		cancelOwn()
@@ -283,7 +300,11 @@ type boundsSeen struct {
 
 func (b *boundsSeen) note(step string, ctx context.Context) { //nolint:revive // the step names what the context is of
 	left := time.Duration(-1)
-	if ends, bounded := ctx.Deadline(); bounded {
+	ends, bounded := database.BoundOf(ctx) // the catch-up's steps, which carry no deadline
+	if !bounded {
+		ends, bounded = ctx.Deadline() // the intake's
+	}
+	if bounded {
 		left = time.Until(ends)
 	}
 	b.mutex.Lock()

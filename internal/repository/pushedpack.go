@@ -112,13 +112,16 @@ type KeptPush struct {
 	Run, Project uuid.UUID
 }
 
-// KeptPushes are the pushes the record holds, oldest first (B167).
-func (r *RunRepository) KeptPushes(ctx context.Context) ([]KeptPush, error) {
+// KeptPushes are the pushes the record holds, oldest first (B167), each page of the read within a
+// bound of its own.
+func (r *RunRepository) KeptPushes(ctx context.Context, page PageBound) ([]KeptPush, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var kept []KeptPush
 	after := sqlc.ListPushedPacksParams{Maximum: keptPushesPage}
 	for {
-		rows, err := queries.ListPushedPacks(ctx, after)
+		reading, cancel := page.of(ctx)
+		rows, err := queries.ListPushedPacks(reading, after)
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("list the pushed packs: %w", mapError(err))
 		}

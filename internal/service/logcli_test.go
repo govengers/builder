@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,13 +59,17 @@ func TestTheCLIReadsUnitAndBuildLogsFromTheServer(t *testing.T) {
 	retake(t, application, setup.run, assign.Assignment, func() {
 		// the dropped one comes back while the unit still waits, and waits too. The cut ends first:
 		// the CLI gives up after some six seconds of connections refused.
+		opened := proxy.opened()
 		proxy.cut(false)
 		// one that comes while the unit waits for its next agent waits, as one of a unit no agent took yet
-		between = startCLI(t.Context(), t, application.Server.URL, "log", setup.run.String(), "--unit", "u1", "--json")
-		later = startCLI(t.Context(), t, application.Server.URL, "log", setup.run.String(), "--unit", "later", "--json")
+		between = startCLI(t.Context(), t, proxy.url(), "log", setup.run.String(), "--unit", "u1", "--json")
+		later = startCLI(t.Context(), t, proxy.url(), "log", setup.run.String(), "--unit", "later", "--json")
+		require.Eventually(t, func() bool { return proxy.opened() >= opened+3 }, testapplication.AwaitDeadline, 10*time.Millisecond)
+		// The server looks at a waiting unit again on its own timer, first after about 1 s, and no
+		// event says what a later look will not do: real time, long for a look a loaded host delays.
 		testwait.Never(t, func() bool {
 			return strings.Contains(dropped.stdout.String()+between.stdout.String(), `"event":"unitEnd"`)
-		}, 2*time.Second, 50*time.Millisecond)
+		}, 5*time.Second, 50*time.Millisecond)
 	})
 	assign.Fence = 2
 	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("second take\n")})
@@ -208,6 +213,7 @@ type cuttableProxy struct {
 	mutex       sync.Mutex
 	refusing    bool
 	connections []net.Conn
+	upgraded    atomic.Int64
 }
 
 func newCuttableProxy(t *testing.T, server string) *cuttableProxy {
@@ -242,12 +248,36 @@ func (p *cuttableProxy) forward(client net.Conn, server string) {
 		return
 	}
 	p.connections = append(p.connections, client, upstream)
-	for _, pair := range [][2]net.Conn{{client, upstream}, {upstream, client}} {
-		go func() {
-			_, _ = io.Copy(pair[0], pair[1]) // ends when either side is closed
-			_ = pair[0].Close()
-		}()
+	// each ends when either side is closed
+	go func() {
+		_, _ = io.Copy(upstream, client)
+		_ = upstream.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(client, &upgrades{Reader: upstream, seen: &p.upgraded})
+		_ = client.Close()
+	}()
+}
+
+// opened is how many streams the server has opened through the proxy.
+func (p *cuttableProxy) opened() int64 { return p.upgraded.Load() }
+
+// upgrades counts a connection whose server answers with the switch to a stream.
+type upgrades struct {
+	io.Reader
+	seen    *atomic.Int64
+	decided bool
+}
+
+func (u *upgrades) Read(into []byte) (int, error) {
+	read, err := u.Reader.Read(into)
+	if !u.decided && read > 0 {
+		u.decided = true
+		if bytes.HasPrefix(into[:read], []byte("HTTP/1.1 101")) {
+			u.seen.Add(1)
+		}
 	}
+	return read, err
 }
 
 // cut drops every connection and, refusing, each new one until cut(false).

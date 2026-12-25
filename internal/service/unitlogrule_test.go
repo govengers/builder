@@ -96,6 +96,10 @@ func logOwed(ctx context.Context, application *testapplication.Application, run 
 
 var buildOutput = strings.Repeat("built by the build\n", 8)
 
+// noClockListing is how long a log stays owed for a test to say that nothing lists by the clock.
+// No event says that of a clock: it is real time, long for a listing a loaded host delays.
+const noClockListing = 10 * time.Second
+
 // The record says which logs are owed and the writer alone decides: a log whose every signal is
 // lost, its debt one the writer never listed, completes after the listing of a resume or a
 // resynchronisation, and not before: nothing lists by the clock (B1, B128).
@@ -109,7 +113,7 @@ func TestAnOwedLogWithoutASignalCompletesAfterTheNextListing(t *testing.T) {
 	owe("DELETE FROM run_unit_logs WHERE run_id = $1") // the writer begins with nothing owed
 	logs, written, stop := setup.watching(t, runlog.Options{})
 	defer stop()
-	time.Sleep(time.Second) // its first listing
+	require.Eventually(t, func() bool { return !written.Lists() }, testapplication.AwaitDeadline, 10*time.Millisecond, "its first listing")
 
 	setup.endBuild(t, buildOutput, "green", 0)
 	owe("INSERT INTO run_unit_logs (run_id) VALUES ($1) ON CONFLICT DO NOTHING")
@@ -117,7 +121,8 @@ func TestAnOwedLogWithoutASignalCompletesAfterTheNextListing(t *testing.T) {
 	testwait.Never(t, func() bool {
 		owed, err := logOwed(context.Background(), setup.application, setup.run)
 		return err == nil && !owed
-	}, 3*time.Second, 100*time.Millisecond)
+	}, noClockListing, 100*time.Millisecond)
+	require.True(t, setup.owed(t))
 
 	var listing sync.WaitGroup
 	defer listing.Wait()
@@ -272,7 +277,7 @@ func TestAResumeListsTheOwedLogs(t *testing.T) {
 	// a debt nothing signals: the table of the owed logs is not in the change feed
 	_, err = application.Pool.Exec(t.Context(), "INSERT INTO run_unit_logs (run_id) VALUES ($1)", run)
 	require.NoError(t, err)
-	testwait.Never(t, func() bool { return !owed() }, 3*time.Second, 100*time.Millisecond)
+	testwait.Never(t, func() bool { return !owed() }, noClockListing, 100*time.Millisecond)
 
 	application.Execution.Dispatcher.Pause()
 	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
