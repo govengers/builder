@@ -20,7 +20,6 @@ import (
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 )
 
 // journalRead follows the run's log to its end while others write it.
@@ -439,16 +438,32 @@ func TestAFailingListingOfOwedLogsSaysSoOnce(t *testing.T) {
 	setup := newRuled(t)
 	setup.endBuild(t, "broken\n", "red", 1)
 	setup.decideAndFinish(t)
-	_, err := setup.application.Pool.Exec(t.Context(), "ALTER TABLE run_unit_logs RENAME TO inaccessible")
-	require.NoError(t, err)
+	// The table's place is taken by a view that refuses each read and counts it: a sequence's
+	// number stays taken when its statement fails.
+	for _, statement := range []string{
+		"ALTER TABLE run_unit_logs RENAME TO inaccessible",
+		"CREATE SEQUENCE listings",
+		"CREATE VIEW run_unit_logs AS SELECT * FROM inaccessible WHERE 1 / (nextval('listings') * 0) = 1",
+	} {
+		_, err := setup.application.Pool.Exec(t.Context(), statement)
+		require.NoError(t, err)
+	}
+	listed := func() (times int64) {
+		require.NoError(t, setup.application.Pool.QueryRow(t.Context(), "SELECT last_value FROM listings").Scan(&times))
+		return times
+	}
 	_, _, stop := setup.watching(t, runlog.Options{})
 	defer stop()
 	events := setup.application.Events
 	events.AwaitCount(t, "name", "run.unit_log_list", 1)
-	testwait.Never(t, func() bool { return len(events.Matching("name", "run.unit_log_list")) > 1 }, 3*time.Second, 100*time.Millisecond)
+	// by the third listing the second has failed and said what it says
+	require.Eventually(t, func() bool { return listed() >= 3 }, testapplication.AwaitDeadline, 20*time.Millisecond)
+	require.Len(t, events.Matching("name", "run.unit_log_list"), 1)
 
-	_, err = setup.application.Pool.Exec(t.Context(), "ALTER TABLE inaccessible RENAME TO run_unit_logs")
-	require.NoError(t, err)
+	for _, statement := range []string{"DROP VIEW run_unit_logs", "ALTER TABLE inaccessible RENAME TO run_unit_logs"} {
+		_, err := setup.application.Pool.Exec(t.Context(), statement)
+		require.NoError(t, err)
+	}
 	setup.completes(t)
 }
 

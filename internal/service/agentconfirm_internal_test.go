@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -102,33 +103,36 @@ func TestNothingIsToldOnAReadThatIsNotConfirmed(t *testing.T) {
 		for outcome, answer := range map[string]error{"confirmed": nil, "not confirmed": database.ErrCommitUnconfirmed} {
 			t.Run(name+", "+outcome, func(t *testing.T) {
 				t.Parallel()
-				told, asked, answered := make(sentFrames, 4), make(chan int, 1), make(chan struct{})
+				synctest.Test(t, func(t *testing.T) {
+					told, asked, answered := make(sentFrames, 4), make(chan int, 1), make(chan struct{})
 
-				way(t, told, func(dispatch *AgentDispatch) {
-					if dispatch.hub == nil {
-						dispatch.hub = &AgentHub{}
+					way(t, told, func(dispatch *AgentDispatch) {
+						if dispatch.hub == nil {
+							dispatch.hub = &AgentHub{}
+						}
+						dispatch.hub.standbys = true
+						dispatch.hub.leader = confirming{confirm: func() error {
+							asked <- len(told)
+							defer close(answered)
+							return answer
+						}}
+					})
+
+					select {
+					case before := <-asked:
+						require.Zero(t, before, "nothing goes ahead of the confirmation")
+					case <-time.After(10 * time.Second): //nolint:forbidigo // bounds a confirmation never asked for
+						t.Fatal("no confirmation was made")
 					}
-					dispatch.hub.standbys = true
-					dispatch.hub.leader = confirming{confirm: func() error {
-						asked <- len(told)
-						defer close(answered)
-						return answer
-					}}
+					<-answered
+					if answer != nil {
+						// the bubble's time: a loaded host delays nothing past the look
+						testwait.Never(t, func() bool { return len(told) > 0 }, time.Minute, time.Second)
+						return
+					}
+					require.Eventually(t, func() bool { return len(told) > 0 }, 10*time.Second, 10*time.Millisecond)
+					require.IsType(t, protocol.Settled{}, <-told)
 				})
-
-				select {
-				case before := <-asked:
-					require.Zero(t, before, "nothing goes ahead of the confirmation")
-				case <-time.After(10 * time.Second): //nolint:forbidigo // bounds a confirmation never asked for
-					t.Fatal("no confirmation was made")
-				}
-				<-answered
-				if answer != nil {
-					testwait.Never(t, func() bool { return len(told) > 0 }, 200*time.Millisecond, 20*time.Millisecond)
-					return
-				}
-				require.Eventually(t, func() bool { return len(told) > 0 }, 10*time.Second, 10*time.Millisecond)
-				require.IsType(t, protocol.Settled{}, <-told)
 			})
 		}
 	}

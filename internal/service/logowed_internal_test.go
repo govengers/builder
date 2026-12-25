@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,35 +58,42 @@ func TestTheQuestionsForManyLogsShareOneRoom(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir()})
-			require.NoError(t, err)
-			source := &askedAtOnce{release: make(chan struct{})}
-			mender, err := NewLogMender(logs, source)
-			require.NoError(t, err)
-			var (
-				all   sync.WaitGroup
-				mutex sync.Mutex
-				taken int
-			)
-			for range many {
-				all.Go(func() {
-					mender.fetch(context.Background(), OwedLog{ID: uuid.New(), Generation: 1}, 0, each.length, func([]byte) {
-						mutex.Lock()
-						defer mutex.Unlock()
-						taken++
+			synctest.Test(t, func(t *testing.T) {
+				logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir()})
+				require.NoError(t, err)
+				source := &askedAtOnce{release: make(chan struct{})}
+				mender, err := NewLogMender(logs, source)
+				require.NoError(t, err)
+				var (
+					all   sync.WaitGroup
+					mutex sync.Mutex
+					taken int
+				)
+				// a failed look leaves no claim behind: the bubble would end on the blocked ones
+				answer := sync.OnceFunc(func() { close(source.release) })
+				defer all.Wait()
+				defer answer()
+				for range many {
+					all.Go(func() {
+						mender.fetch(context.Background(), OwedLog{ID: uuid.New(), Generation: 1}, 0, each.length, func([]byte) {
+							mutex.Lock()
+							defer mutex.Unlock()
+							taken++
+						})
 					})
-				})
-			}
+				}
 
-			require.Eventually(t, func() bool { waiting, _ := source.now(); return waiting >= each.together }, time.Minute, time.Millisecond)
-			testwait.Never(t, func() bool { waiting, _ := source.now(); return waiting > each.together }, 100*time.Millisecond, 10*time.Millisecond)
-			close(source.release)
-			all.Wait()
+				require.Eventually(t, func() bool { waiting, _ := source.now(); return waiting >= each.together }, time.Minute, time.Millisecond)
+				// the bubble's time: every claim that can ask has asked before it passes
+				testwait.Never(t, func() bool { waiting, _ := source.now(); return waiting > each.together }, time.Minute, time.Second)
+				answer()
+				all.Wait()
 
-			_, ran := source.now()
-			require.Equal(t, many, ran)
-			require.Equal(t, many, taken)
-			require.LessOrEqual(t, source.most, int64(logFetchRoom))
+				_, ran := source.now()
+				require.Equal(t, many, ran)
+				require.Equal(t, many, taken)
+				require.LessOrEqual(t, source.most, int64(logFetchRoom))
+			})
 		})
 	}
 }

@@ -9,21 +9,25 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 )
 
 // A run whose image an agent pulls stays queued; once no agent brings it, an agent takes the run
 // and its end names why the pull failed (B145).
 func TestARunWaitsForItsImagesPullAndEndsWithItsReason(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentPullWait: time.Hour, AgentImageWait: 200 * time.Millisecond})
+	const imageWait = 200 * time.Millisecond
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentPullWait: time.Hour, AgentImageWait: imageWait})
 	projectID, commit := project(t, application)
+	otherID, requestOther := secondProject(t, application)
 	agent := connectAnswerAgent(t, application, "agent-1")
 	const image = "example.com/sandbox:1"
 	says := func(pull protocol.PoolPull) {
 		agent.Send(protocol.Pool{
 			Type: protocol.TypePool, Generation: agent.welcome.PoolGeneration,
-			Projects: []protocol.PoolProject{{Project: projectID, Digests: map[string]string{}}}, Pulls: []protocol.PoolPull{pull},
+			Projects: []protocol.PoolProject{
+				{Project: projectID, Digests: map[string]string{}},
+				{Project: otherID, Digests: map[string]string{secondImage: digestOfTests}},
+			}, Pulls: []protocol.PoolPull{pull},
 		})
 	}
 	pulling := func() []string {
@@ -40,10 +44,21 @@ func TestARunWaitsForItsImagesPullAndEndsWithItsReason(t *testing.T) {
 	agent.Capacity(2, 1, 0)
 
 	run := requestRef(t, application, commit)
-	testwait.Never(t, func() bool {
-		waiting, err := application.Runs.ByID(t.Context(), run)
-		return err != nil || waiting.State != model.RunStateQueued
-	}, 500*time.Millisecond, 20*time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, waiting := application.Execution.Dispatcher.Counts()
+		return waiting == 1
+	}, 10*time.Second, 5*time.Millisecond)
+	// past the wait for an agent with the image, from where only the pull holds the run back; a
+	// later look is as good, so a loaded host changes nothing
+	time.Sleep(imageWait) //nolint:forbidigo // the wait itself has to pass
+	// A younger run of another project gets the free slot: the walk that gave it out passed over
+	// the older one, which it would have taken first.
+	other := requestOther()
+	var probe protocol.Assign
+	agent.Read(protocol.TypeAssign, &probe)
+	require.Equal(t, other, probe.Assignment)
+	require.Equal(t, model.RunStateQueued, mustRun(t, application, run).State)
+	agent.Capacity(2, 1, probe.Seq)
 
 	says(protocol.PoolPull{Image: image, State: protocol.PullRetrying, Failures: 3, Reason: "denied"})
 	var assign protocol.Assign
