@@ -3,6 +3,7 @@ package push
 import (
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,11 +30,11 @@ func TestTheWatchOfGitsTrace(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				reader, writer := io.Pipe()
-				late := false
+				var late atomic.Bool
 				watched := make(chan struct{})
 				go func() {
 					defer close(watched)
-					watchForRequest(reader, 5*time.Second, func() { late = true })
+					watchForRequest(reader, 5*time.Second, func() { late.Store(true) })
 				}()
 				for _, written := range testCase.writes {
 					_, _ = io.WriteString(writer, written)
@@ -41,7 +42,7 @@ func TestTheWatchOfGitsTrace(t *testing.T) {
 
 				time.Sleep(time.Minute)
 
-				assert.Equal(t, testCase.late, late)
+				assert.Equal(t, testCase.late, late.Load())
 				_ = writer.Close()
 				<-watched
 			})
