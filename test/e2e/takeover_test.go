@@ -217,7 +217,7 @@ func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 	<-installed.leader.exited
 	*installed.leader.exit = nil // killed on purpose
 	installed.requireTakeover(t, fault, killedTakeover, epoch)
-	command.release(t) // one slot, for the two that wait
+	command.release(t) // one slot, for the three that wait
 
 	read := func(id uuid.UUID) api.RunItem {
 		log, ended := installed.follow(t, id.String(), "").ended(t)
