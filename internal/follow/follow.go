@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -110,9 +111,9 @@ type Options struct {
 	// Unit is the unit whose log is followed, none for a run's log.
 	Unit Unit
 	// IdleTimeout is how long a connection may give no sign of life (data, ping or pong) before it
-	// is given up and resumed (default 15 s, B72). The follower pings as a connection opens and
-	// after a third of it without a sign, so that a quiet server answers and a dead or frozen one
-	// is noticed. The bound holds once a pong was
+	// is given up and resumed (default 15 s, B72). After a third of it without a sign, and that
+	// long after a connection opened at the latest, the follower pings, so that a quiet server
+	// answers and a dead or frozen one is noticed. The bound holds once a pong was
 	// seen in this follow: until then the way may not carry pings, and a connection has
 	// unprovenFactor times as long. The time the output takes is no silence. The follower sends
 	// pongs of its own every third of it, so that the server keeps a connection whose output
@@ -533,7 +534,9 @@ type frameReader struct {
 	connection  wire
 	idleTimeout time.Duration
 	life        *life
-	asking      *time.Timer // the next ping, unless the server is heard before
+	asking      *time.Timer // the next ping, put off by what is heard
+	askedBy     time.Time   // the first ping's moment at the latest
+	asked       atomic.Bool // a ping went out
 }
 
 // prepare sets the first read deadline and takes pongs as signs of life.
@@ -566,26 +569,36 @@ func (r *frameReader) extendDeadline() {
 	_ = r.connection.SetReadDeadline(deadline) // fails only on a closed connection, which the next read reports
 }
 
-// askForLife pings the server as the connection opens, and again once it has been silent for a
-// third of the idle timeout: its own pings come every 30 s only, and a dead or frozen one sends
-// nothing at all. A healthy server answers at once. The first ping is for the pong: a log that is
-// never quiet that long is asked no other time, and no pong would bind it to the idle timeout.
-// A connection bounded by the patience that has not been heard from is asked halfway
-// through what is left at the latest. The returned function stops the schedule.
+// askForLife pings a server that has been silent for a third of the idle timeout: its own pings
+// come every 30 s only, and a dead or frozen one sends nothing at all. A healthy server answers
+// at once. Each connection is also asked that long after it opened at the latest, whatever it
+// hears: a log that is never quiet that long would be asked no other time, and no pong would bind
+// it to the idle timeout. Not as it opens: a server done with a short log closes without waiting
+// for the reader, and a ping that reaches it then resets the connection, the log's end with it.
+// A connection bounded by the patience that has not been heard from is asked halfway through what
+// is left at the latest. The returned function stops the schedule.
 func (r *frameReader) askForLife() (stop func()) {
+	r.askedBy = time.Now().Add(r.quietBeforeAsking())
 	wait := r.quietBeforeAsking()
 	if !r.life.silentUntil.IsZero() {
 		wait = min(wait, time.Until(r.life.silentUntil)/2)
 	}
-	ping := func() {
+	r.asking = time.AfterFunc(wait, func() {
+		r.asked.Store(true)
 		_ = r.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(pongTimeout)) // a failed write shows in the next read
-	}
-	r.asking = time.AfterFunc(wait, ping)
-	ping()
+	})
 	return func() { r.asking.Stop() }
 }
 
 func (r *frameReader) quietBeforeAsking() time.Duration { return r.idleTimeout / 3 }
+
+// untilAsking is the time to the next ping after a sign of life.
+func (r *frameReader) untilAsking() time.Duration {
+	if r.asked.Load() {
+		return r.quietBeforeAsking()
+	}
+	return min(r.quietBeforeAsking(), time.Until(r.askedBy))
+}
 
 // sendPongs sends the server pongs of the follower's own, on one schedule for as long as the
 // connection is followed, until the returned function is called. While the output blocks, one long
@@ -614,7 +627,7 @@ func (r *frameReader) sendPongs() (stop func()) {
 // hear takes a sign of life of the server.
 func (r *frameReader) hear() {
 	r.life.heard = time.Now()
-	r.asking.Reset(r.quietBeforeAsking())
+	r.asking.Reset(r.untilAsking())
 	r.extendDeadline()
 }
 

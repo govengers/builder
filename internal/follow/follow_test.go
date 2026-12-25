@@ -1258,9 +1258,9 @@ func TestFollowRemembersAPongAcrossConnections(t *testing.T) {
 }
 
 // A log that writes without a pause of a third of the idle timeout is never quiet enough to be
-// asked, so each connection is asked as it opens: the pong binds it to the idle timeout although
-// none of this follow was answered before (the first drops unread). Once its server falls silent
-// it is given up after that, not five times later.
+// asked, so each connection is asked that long after it opened all the same: the pong binds it to
+// the idle timeout although none of this follow was answered before (the first drops unread). Once
+// its server falls silent it is given up after that, not five times later.
 func TestFollowBindsABusyConnectionToTheIdleTimeout(t *testing.T) {
 	t.Parallel()
 	const idleTimeout = time.Second
@@ -1299,6 +1299,26 @@ func TestFollowBindsABusyConnectionToTheIdleTimeout(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 2*idleTimeout, "not the 5 times of a way that passes no pongs")
+}
+
+// A server done with a short log closes without reading on, and what reaches it then resets the
+// connection, what the reader has yet to take with it: a connection that young is not pinged.
+func TestFollowDoesNotPingAConnectionAsItOpens(t *testing.T) {
+	t.Parallel()
+	read := make(chan int, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		pings := 0
+		connection.SetPingHandler(func(string) error { pings++; return nil })
+		sendBinary(t, connection, "x")
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 1})
+		waitForClient(connection) // whatever the follower sent before its close is read by now
+		read <- pings
+	})
+
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Zero(t, <-read)
 }
 
 // The handshake of a log says the release of the CLI, as its other requests do.
