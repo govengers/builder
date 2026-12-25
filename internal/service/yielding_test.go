@@ -101,3 +101,45 @@ func TestARunThatGoesLastLeavesTheFollowersTheirPlaces(t *testing.T) {
 		}
 	}
 }
+
+// The followers of a red part are not to come: their places go to a run that goes last while
+// another part of the split run still runs (B174).
+func TestARedPartsFollowersKeepNoPlaceFree(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, commit := splitProject(t, application, append(buildsAndTests(), api.RecipePart{Name: "slow"})...)
+	_, otherCommit := seededSecondProject(t, application)
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(3, 3, 0)
+	requestRef(t, application, commit)
+	assigned := map[uuid.UUID]protocol.Assign{}
+	var seen int64
+	for range 2 { // the build and the part that stays running
+		var assign protocol.Assign
+		agent.Read(protocol.TypeAssign, &assign)
+		assigned[assign.Assignment], seen = assign, max(seen, assign.Seq)
+	}
+	agent.Capacity(3, 1, seen)
+	var build uuid.UUID
+	for id := range assigned {
+		recorded, err := application.Runs.ByID(t.Context(), id)
+		require.NoError(t, err)
+		if recorded.Part == "build" {
+			build = id
+		}
+	}
+	yielding := requestLast(t, application, "other", otherCommit)
+
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Assignment: build, Fence: assigned[build].Fence, Digest: digestOfTests,
+		Outcome: protocol.Outcome{Verdict: "red", ExitCode: new(1)},
+	})
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: build, Fence: assigned[build].Fence}) // its whole log: it merges
+	agent.Capacity(3, 2, seen)
+
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, yielding, assign.Assignment)
+}

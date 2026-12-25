@@ -117,6 +117,10 @@ func TestUnitsThatGoLastAreSharedBehindAllOtherWork(t *testing.T) {
 			units: []model.WaitingUnits{units(one, 9, true)}, runs: []waitingRun{goingLast(lastRun(1, other, 0))},
 			bounded: true, spare: 2, shares: map[uuid.UUID]int{one: 1}, granted: map[uuid.UUID]int{other: 1},
 		},
+		"a place other work takes is not to spare any more": {
+			units:   []model.WaitingUnits{units(one, 3, false), units(other, 5, true)},
+			bounded: true, spare: 3, shares: map[uuid.UUID]int{one: 3}, granted: map[uuid.UUID]int{},
+		},
 		"none to spare, the others still go": {
 			units: []model.WaitingUnits{units(one, 9, true)}, runs: []waitingRun{lastRun(1, other, 0)},
 			bounded: true, shares: map[uuid.UUID]int{}, granted: map[uuid.UUID]int{other: 1},

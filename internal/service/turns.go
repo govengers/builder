@@ -320,18 +320,15 @@ func (t *turns) share(
 	}
 	shares, granted = map[uuid.UUID]int{}, map[uuid.UUID]int{}
 	for range free {
-		switch due := runs.due(running, left, eligible); {
+		due := runs.due(running, left, eligible)
+		runs.spare-- // whoever takes the place: what is to spare for the work that goes last is less
+		switch {
 		case due.run >= 0:
-			taken := runs.take(due.run, running)
-			if taken.yields {
-				runs.spare--
-			}
-			granted[taken.project]++
+			granted[runs.take(due.run, running).project]++
 		case due.units >= 0:
 			project := left[due.units].Project
 			if left[due.units].Last {
 				runs.countYielding(project)
-				runs.spare--
 			}
 			left[due.units].Units--
 			running[project]++

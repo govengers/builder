@@ -502,6 +502,8 @@ func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []mode
 	if err != nil {
 		return late, false, err
 	}
+	// with the parts just marked: the followers of a red one are not to come any more
+	s.tellComing(parent, parts)
 	// before the other parts are all in: a slow one never delays the followers
 	if due := parent.Followers(parts).Due; len(due) > 0 {
 		inserted, err = s.queueFollowers(ctx, parent, parts, due)
