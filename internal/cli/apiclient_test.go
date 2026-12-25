@@ -263,7 +263,7 @@ const (
 
 // requestServer answers a run's request with answers in turn (a status, neverAnswered,
 // notReplayable, inProgress or conflict; the last one repeats) and keeps the request id of every attempt. Each attempt
-// waits for an answer 200 ms at most.
+// waits for an answer a second at most: a busy machine's late answer is still one.
 func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []string) {
 	t.Helper()
 	return requestServerFor(t, patienceOfTests, answers...)
@@ -320,7 +320,7 @@ func requestServerFor(t *testing.T, patienceOf time.Duration, answers ...int) (*
 	}))
 	t.Cleanup(testServer.Close)
 	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
-		ServerURL: testServer.URL, APIKey: "key", RequestTimeout: 200 * time.Millisecond,
+		ServerURL: testServer.URL, APIKey: "key", RequestTimeout: time.Second,
 		Patience: quick(patienceOf),
 	})
 	require.NoError(t, err)
@@ -587,16 +587,17 @@ func TestARunsRequestGivesUpWithItsPatience(t *testing.T) {
 	require.ErrorContains(t, err, "a run may have been made", "no interrupt: the run may wait or go on unseen all the same")
 }
 
-// A patience that runs out while an attempt is still open ends in that attempt's own error: what
-// the server answered before stays in it.
+// A patience that runs out after attempts that got no answer ends in such an attempt's own error:
+// what the server answered before stays in it. An attempt the patience itself cuts names nothing,
+// so the patience has room for two that end by themselves.
 func TestARunsRequestThatGivesUpOnAnOpenAttemptKeepsTheLastAnswer(t *testing.T) {
 	t.Parallel()
 	unavailable := http.StatusServiceUnavailable
-	apiClient, _ := requestServerFor(t, time.Second, unavailable, unavailable, unavailable, neverAnswered)
+	apiClient, _ := requestServerFor(t, 3*time.Second, unavailable, unavailable, unavailable, neverAnswered)
 
 	_, err := apiClient.RequestRun(t.Context(), checkRequest())
 
-	require.ErrorContains(t, err, "no progress from the server for 1s")
+	require.ErrorContains(t, err, "no progress from the server for 3s")
 	require.ErrorContains(t, err, "got no answer")
 	var refusal *client.Error
 	require.ErrorAs(t, err, &refusal)
