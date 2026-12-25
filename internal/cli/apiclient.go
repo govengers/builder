@@ -150,6 +150,11 @@ func requestBody(request RunRequest) api.RequestRunRequest {
 	if request.First {
 		body.First = &request.First
 	}
+	// never left out for a server that does not know it, unlike the line: without it the run would
+	// not yield, which is what its caller asked for
+	if request.Last {
+		body.Last = &request.Last
+	}
 	if request.Line != "" {
 		body.Line = &request.Line
 	}

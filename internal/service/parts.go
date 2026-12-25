@@ -39,16 +39,20 @@ type PartsService struct {
 	partLogWait time.Duration
 	workers     runWorkers
 	within      boundedBy
+	coming      func(split model.Run, unqueued int, queued []uuid.UUID)
 	mutex       sync.Mutex
 	// late are the ended parts whose log is not complete yet, since when the merge found it so.
 	late map[uuid.UUID]time.Time
 	// written are the parts whose block is in the log and whose mark is not in the record yet: a
 	// mark that fails is tried again without writing the block again.
 	written map[uuid.UUID]bool
+	// owing are the split runs last told to have parts to come (tellComing).
+	owing map[uuid.UUID]bool
 }
 
 // PartsServiceOptions are the dependencies of a PartsService; all are required but Leadership, nil
-// for a server that always leads, and LogOwed (Agents.OwesLog), nil where no log is owed.
+// for a server that always leads, LogOwed (Agents.OwesLog), nil where no log is owed, and Coming
+// (Agents.Coming), nil where nothing is told.
 type PartsServiceOptions struct {
 	RunService *RunService
 	Remote     Remote // cuts the trees of followers with inputs (B141, B168)
@@ -56,6 +60,7 @@ type PartsServiceOptions struct {
 	Emitter    wideevent.Emitter
 	Leadership Leadership
 	LogOwed    func(run uuid.UUID) bool
+	Coming     func(split model.Run, unqueued int, queued []uuid.UUID)
 	// Mender claims a part's short log before it goes into the split run's (design B163); nil
 	// without standbys.
 	Mender *LogMender
@@ -76,10 +81,14 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 	if logOwed == nil {
 		logOwed = func(uuid.UUID) bool { return false }
 	}
+	coming := options.Coming
+	if coming == nil {
+		coming = func(model.Run, int, []uuid.UUID) {}
+	}
 	service := &PartsService{
-		logOwed: logOwed, mender: options.Mender, within: boundedByDefault(options.WithTimeout),
+		coming: coming, logOwed: logOwed, mender: options.Mender, within: boundedByDefault(options.WithTimeout),
 		runs: options.RunService, remote: options.Remote, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
-		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
+		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{}, owing: map[uuid.UUID]bool{},
 	}
 	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.merge_parts", settle: service.Settle, final: finalError}
 	return service, nil
@@ -111,6 +120,7 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 	for index, run := range listed {
 		due[index] = run.ID
 	}
+	due = s.alsoOwing(due)
 	var failures []error
 	for batch := range slices.Chunk(due, repository.SplitRunsBatch) {
 		var parents []model.Run
@@ -148,12 +158,16 @@ func (s *PartsService) recover(ctx context.Context, parent model.Run, parts []mo
 	case !parent.Split():
 		return nil
 	case parent.State.Ended():
+		s.tellComing(parent, parts)
 		return s.end(ctx, parent, parts)
 	case parent.State != model.RunStateRunning:
 		return nil
 	}
 	summary, err := s.unfit(ctx, parent, parts)
 	if err != nil || summary == "" {
+		if err == nil {
+			s.tellComing(parent, parts)
+		}
 		return err
 	}
 	return s.refuse(ctx, parent, parts, summary)
@@ -265,6 +279,7 @@ func (s *PartsService) look(ctx context.Context, id uuid.UUID) (late failedLogs,
 	case err != nil || parent == nil:
 		return nil, false, err
 	case parent.State.Ended():
+		s.tellComing(*parent, parts)
 		return nil, false, s.end(ctx, *parent, parts)
 	}
 	summary, err := s.unfit(ctx, *parent, parts)
@@ -274,9 +289,58 @@ func (s *PartsService) look(ctx context.Context, id uuid.UUID) (late failedLogs,
 	if summary != "" {
 		return nil, false, s.refuse(ctx, *parent, parts, summary)
 	}
+	s.tellComing(*parent, parts)
 	late, inserted, err := s.merge(ctx, *parent, parts)
 	// read again: a follower's run may have ended as it was queued
 	return late, err == nil && inserted, err
+}
+
+// tellComing says what the split run has still to bring into the queue: nothing once it ended or
+// when it goes last itself. Its followers not queued yet count with all the shards they declare,
+// its closing part while every part that ended is green.
+func (s *PartsService) tellComing(parent model.Run, parts []model.Run) {
+	if parent.State.Ended() || parent.Last {
+		s.tell(parent, 0, nil)
+		return
+	}
+	unqueued := parent.Followers(parts).Coming()
+	if _, unrun := pendingClosing(parent, parts); unrun && !slices.ContainsFunc(parts, func(part model.Run) bool {
+		return part.State.Ended() && part.Verdict != model.VerdictGreen
+	}) {
+		unqueued++
+	}
+	var queued []uuid.UUID
+	for _, part := range parts {
+		if part.State == model.RunStateQueued {
+			queued = append(queued, part.ID)
+		}
+	}
+	s.tell(parent, unqueued, queued)
+}
+
+// tell hands on what tellComing found and notes whether the split run is owed anything.
+func (s *PartsService) tell(parent model.Run, unqueued int, queued []uuid.UUID) {
+	s.mutex.Lock()
+	if unqueued+len(queued) > 0 {
+		s.owing[parent.ID] = true
+	} else {
+		delete(s.owing, parent.ID)
+	}
+	s.mutex.Unlock()
+	s.coming(parent, unqueued, queued)
+}
+
+// alsoOwing is due with the split runs told to have parts to come that it lacks: one that ended
+// while its change was missed is looked at once more, or its places stayed kept free.
+func (s *PartsService) alsoOwing(due []uuid.UUID) []uuid.UUID {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	for id := range s.owing {
+		if !slices.Contains(due, id) {
+			due = append(due, id)
+		}
+	}
+	return due
 }
 
 // awaitLogs waits until one of the late logs, followed since the merge found it incomplete, is

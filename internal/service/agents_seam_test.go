@@ -28,6 +28,8 @@ type fakeAgents struct {
 
 func (*fakeAgents) Offer(model.Run, time.Time) {}
 
+func (a *fakeAgents) Coming(model.Run, int, []uuid.UUID) {}
+
 func (a *fakeAgents) Reddened(split uuid.UUID, _ time.Time) {
 	select {
 	case a.red <- split:

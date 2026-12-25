@@ -27,6 +27,7 @@ const (
 	flagCancelOnInterrupt = "cancel-on-interrupt"
 	flagFresh             = "fresh"
 	flagFirst             = "first"
+	flagLast              = "last"
 	flagNoSupersede       = "no-supersede"
 )
 
@@ -49,6 +50,7 @@ func (c *CLI) runCommand() *cli.Command {
 			&cli.BoolFlag{Name: flagNoSupersede, Usage: "keep the runs of this worktree and branch that have not started"},
 			&cli.BoolFlag{Name: flagFresh, Usage: "execute the recipe even when an earlier green run of the same tree, recipe and image could answer it"},
 			&cli.BoolFlag{Name: flagFirst, Usage: "go first among the project's waiting runs"},
+			&cli.BoolFlag{Name: flagLast, Usage: "run only when nothing else waits, also runs requested later"},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
 			verb, err := c.newRunVerb(command)
@@ -75,6 +77,7 @@ type runVerb struct {
 	cancelOnInterrupt bool
 	fresh             bool
 	first             bool
+	last              bool
 	noSupersede       bool
 	// line is where this verb works (B127), empty for a run that replaces none.
 	line string
@@ -116,7 +119,7 @@ func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
 	return &runVerb{
 		cli: c, api: api, follower: follower, reporter: c.reporterFor(command), settings: resolved,
 		recipe: recipe, ref: command.String(flagRef), noFollow: command.Bool(flagNoFollow),
-		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), first: command.Bool(flagFirst), noSupersede: command.Bool(flagNoSupersede), requestID: requestID, takeSnapshot: takeWorkingTree, started: started,
+		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), first: command.Bool(flagFirst), last: command.Bool(flagLast), noSupersede: command.Bool(flagNoSupersede), requestID: requestID, takeSnapshot: takeWorkingTree, started: started,
 	}, nil
 }
 
@@ -207,7 +210,7 @@ func (r *runVerb) submitRef(ctx context.Context) (RequestedRun, error) {
 		return RequestedRun{}, err
 	}
 	r.commit = commit
-	requested, err := r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Ref: commit, Fresh: r.fresh, First: r.first})
+	requested, err := r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Ref: commit, Fresh: r.fresh, First: r.first, Last: r.last})
 	if err != nil {
 		return RequestedRun{}, fmt.Errorf("request a run of %s for %s: %w", r.recipe, short(commit), err)
 	}
@@ -273,7 +276,7 @@ const pushBudget = 30 * time.Minute
 
 // pushRunRequest is the request of a run the working tree is pushed to.
 func (r *runVerb) pushRunRequest() RunRequest {
-	return RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh, First: r.first, Line: r.line}
+	return RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh, First: r.first, Last: r.last, Line: r.line}
 }
 
 // push pushes the snapshot and decides what a failed push means. A push refused for its token

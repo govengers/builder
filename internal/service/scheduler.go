@@ -19,7 +19,9 @@ type Scheduler struct {
 	mutex   sync.Mutex
 	running map[uuid.UUID]uuid.UUID // the slots' holders, each with its project
 	queue   turns
-	blocked bool
+	// yielding are the slots' holders that go last (B174).
+	yielding map[uuid.UUID]bool
+	blocked  bool
 	// paused holds every free slot while the server does not lead (B81), apart from blocked,
 	// which a runtime that cannot list its leftovers sets and clears.
 	paused bool
@@ -46,7 +48,7 @@ func NewScheduler(options *SchedulerOptions) (*Scheduler, error) {
 	if changed == nil {
 		changed = func() {}
 	}
-	return &Scheduler{slots: options.Slots, start: options.Start, changed: changed, running: map[uuid.UUID]uuid.UUID{}}, nil
+	return &Scheduler{slots: options.Slots, start: options.Start, changed: changed, running: map[uuid.UUID]uuid.UUID{}, yielding: map[uuid.UUID]bool{}}, nil
 }
 
 // Offer takes a queued run of a project: it starts at once when a slot is free and it has a turn,
@@ -122,8 +124,12 @@ func (s *Scheduler) held() bool { return s.blocked || s.paused || s.holding }
 func (s *Scheduler) startWaiting(changed bool) {
 	var starts []uuid.UUID
 	executing := map[uuid.UUID]int{}
-	for _, project := range s.running {
+	s.queue.yielding = map[uuid.UUID]int{}
+	for run, project := range s.running {
 		executing[project]++
+		if s.yielding[run] {
+			s.queue.countYielding(project)
+		}
 	}
 	for !s.held() && len(s.running) < s.slots {
 		next, found := s.queue.next(executing, func(*waitingRun) bool { return true })
@@ -131,6 +137,9 @@ func (s *Scheduler) startWaiting(changed bool) {
 			break
 		}
 		s.running[next.run] = next.project
+		if next.yields {
+			s.yielding[next.run] = true
+		}
 		starts = append(starts, next.run)
 	}
 	s.mutex.Unlock()
@@ -150,6 +159,7 @@ func (s *Scheduler) Done(run uuid.UUID) {
 		return
 	}
 	delete(s.running, run)
+	delete(s.yielding, run)
 	s.startWaiting(true)
 }
 

@@ -213,6 +213,8 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
+	// yields is work of a run that goes last (B174).
+	yields bool
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
 	// generation is that of the log of a holder set aside by a pause: its assignment, which says
@@ -334,9 +336,24 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, moved: offered.Moved(), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, yields: offered.Last, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, moved: offered.Moved(), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
+}
+
+// Coming implements Agents.
+func (d *AgentDispatch) Coming(split model.Run, unqueued int, queued []uuid.UUID) {
+	d.mutex.Lock()
+	absent := slices.DeleteFunc(slices.Clone(queued), func(run uuid.UUID) bool {
+		_, held := d.running[run]
+		_, written := d.writing[run]
+		return held || written
+	})
+	fewer := d.queue.expect(split.ID, split.ProjectID, split.Project, unqueued, absent)
+	d.mutex.Unlock()
+	if fewer {
+		d.assign() // places the parts were owed may be free for the work that goes last
+	}
 }
 
 // Reddened implements Agents.
@@ -1071,18 +1088,20 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 	var earliest time.Time
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	executing := d.executingByProject()
+	d.queue.yielding = d.yieldingByProject()
 	routed := func(run *waitingRun) bool {
 		if granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
 			return false
 		}
 		agent, until := d.route(run, routes)
-		if agent == nil {
-			run.waitedForImage = true
-			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
-				earliest = until
-			}
+		if agent != nil {
+			return d.mayYield(run, agent, executing)
 		}
-		return agent != nil
+		run.waitedForImage = true
+		if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+		return false
 	}
 	for d.anyTakes() {
 		next, found := d.queue.next(executing, routed)
@@ -1093,7 +1112,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
-		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
+		d.writing[next.run] = dispatched{agent: agent.key, project: next.project, yields: next.yields}
 		d.inflight[agent.key]++
 		go d.write(d.leadingContext(), agent, next, d.period)
 		taken++

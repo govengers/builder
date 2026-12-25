@@ -2939,6 +2939,9 @@
           "fresh": {
             "type": "boolean"
           },
+          "last": {
+            "type": "boolean"
+          },
           "line": {
             "type": "string"
           },
@@ -3159,6 +3162,9 @@
           "kind": {
             "$ref": "#/components/schemas/RecipeKind"
           },
+          "last": {
+            "type": "boolean"
+          },
           "load": {
             "allOf": [
               {
@@ -3333,6 +3339,7 @@
           "stageDurations",
           "fresh",
           "first",
+          "last",
           "replayed",
           "sourceRun",
           "savedSeconds",

@@ -256,7 +256,7 @@ func (q *Queries) ListRunUnits(ctx context.Context, arg ListRunUnitsParams) ([]R
 
 const listRunsToHandOut = `-- name: ListRunsToHandOut :many
 WITH open AS (
-    SELECT run.id, run.project_id, coalesce(run.queued_at, run.created_at)
+    SELECT run.id, run.project_id, run.last_of_all, coalesce(run.queued_at, run.created_at)
         + CASE WHEN EXISTS (SELECT FROM run_units AS red WHERE red.run_id = run.id AND red.outcome = 'red')
             THEN make_interval(secs => $3::double precision) ELSE interval '0' END
         - CASE WHEN run.first_in_project THEN make_interval(secs => $4::double precision) ELSE interval '0' END AS since
@@ -265,11 +265,11 @@ WITH open AS (
         AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
 )
 SELECT ranked.id
-FROM (SELECT open.id, open.project_id, open.since, row_number() OVER (PARTITION BY open.project_id ORDER BY open.since, open.id) AS place FROM open) AS ranked
+FROM (SELECT open.id, open.project_id, open.last_of_all, open.since, row_number() OVER (PARTITION BY open.project_id ORDER BY open.last_of_all, open.since, open.id) AS place FROM open) AS ranked
 JOIN (SELECT unnest($1::uuid[]) AS project_id, unnest($2::bigint[]) AS free) AS quota
     ON quota.project_id = ranked.project_id
 WHERE ranked.place <= quota.free
-ORDER BY ranked.since, ranked.id
+ORDER BY ranked.last_of_all, ranked.since, ranked.id
 `
 
 type ListRunsToHandOutParams struct {
@@ -283,8 +283,8 @@ type ListRunsToHandOutParams struct {
 // Of the named runs those a hand-out takes units of, at most free of each project of the quota:
 // each has a unit waiting, so these fill it. In the order their units go out (B124), by the time
 // they were queued, a run with a red unit as if queued red_penalty later, a first run as if queued
-// first_lead earlier (B174). The quota per project is enough for units of first runs and others
-// apart: the dispatch counts them in this same order.
+// first_lead earlier (B174); the runs that go last come after all others. The quota per project is
+// enough for the units of all of them: the dispatch counts them in this same order.
 // two unnests in one select list go row by row together (sqlc knows no unnest of two arrays)
 func (q *Queries) ListRunsToHandOut(ctx context.Context, arg ListRunsToHandOutParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, listRunsToHandOut,
@@ -402,23 +402,24 @@ func (q *Queries) ListUnitHistories(ctx context.Context, arg ListUnitHistoriesPa
 }
 
 const listWaitingUnits = `-- name: ListWaitingUnits :many
-SELECT run.project_id, run.first_in_project, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
+SELECT run.project_id, run.first_in_project, run.last_of_all, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
 FROM run_units AS unit
 JOIN runs AS run ON run.id = unit.run_id
 WHERE unit.state = 'queued' AND run.state = 'running' AND run.id = ANY($1::uuid[])
-GROUP BY run.project_id, run.first_in_project
-ORDER BY since, run.project_id, run.first_in_project
+GROUP BY run.project_id, run.first_in_project, run.last_of_all
+ORDER BY since, run.project_id, run.first_in_project, run.last_of_all
 `
 
 type ListWaitingUnitsRow struct {
 	ProjectID      uuid.UUID
 	FirstInProject bool
+	LastOfAll      bool
 	Units          int64
 	Since          time.Time
 }
 
 // What the named units runs have waiting for a slot, by project and apart for the runs that go
-// first and the others (B174), the longest waiting first (B139). The runs are those the dispatch
+// first, the others and those that go last (B174), the longest waiting first (B139). The runs are those the dispatch
 // knows the agent may take: read by primary key.
 func (q *Queries) ListWaitingUnits(ctx context.Context, runs []uuid.UUID) ([]ListWaitingUnitsRow, error) {
 	rows, err := q.db.Query(ctx, listWaitingUnits, runs)
@@ -432,6 +433,7 @@ func (q *Queries) ListWaitingUnits(ctx context.Context, runs []uuid.UUID) ([]Lis
 		if err := rows.Scan(
 			&i.ProjectID,
 			&i.FirstInProject,
+			&i.LastOfAll,
 			&i.Units,
 			&i.Since,
 		); err != nil {

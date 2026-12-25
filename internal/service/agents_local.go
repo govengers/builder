@@ -32,6 +32,10 @@ type Agents interface {
 	// later, go behind all other waiting work (B139). It is called for each part the server ends
 	// red before anything frees its slot, and with every read of a run whose split run has one.
 	Reddened(split uuid.UUID, redAt time.Time)
+	// Coming says what the running split run has still to bring into the queue: unqueued parts it
+	// has no runs of yet, and queued, its runs the record holds queued. Work that goes last is not
+	// given the places they are owed (B174). It is the whole of it each time.
+	Coming(split model.Run, unqueued int, queued []uuid.UUID)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
 	Withdraw(run model.Run)
 	// OwesLog says whether an agent may still send bytes of the ended run's log for which no
@@ -127,9 +131,13 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 	a.scheduler.offer(waitingRun{
-		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), first: run.First,
+		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), first: run.First, yields: run.Last,
 	})
 }
+
+// Coming implements Agents. The server's own execution moves no files between parts (B140), so
+// its split runs queue all their parts at once: nothing is kept free for them.
+func (*localAgents) Coming(model.Run, int, []uuid.UUID) {}
 
 // Reddened implements Agents.
 func (a *localAgents) Reddened(split uuid.UUID, redAt time.Time) { a.scheduler.reddened(split, redAt) }

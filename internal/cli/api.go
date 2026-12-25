@@ -115,6 +115,8 @@ type RunRequest struct {
 	Ref     string
 	Fresh   bool
 	First   bool
+	// Last puts the run behind all other waiting work (B174).
+	Last bool
 	// Line is where the caller works (B127), empty to replace no run.
 	Line string
 	// RequestID names the request in all its attempts and repeats: the server answers every

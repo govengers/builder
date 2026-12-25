@@ -120,6 +120,7 @@ type dispatchQueue struct {
 	assigned    map[uuid.UUID]protocol.Assign
 	projects    map[string]uuid.UUID
 	requests    map[string]func() uuid.UUID
+	commit      string // on the origin of projectA
 }
 
 func agentQueue(t *testing.T, slots int) queueUnderTest {
@@ -136,7 +137,7 @@ func agentQueue(t *testing.T, slots int) queueUnderTest {
 		return application.Agents.PoolDigest(agent.key, first, firstImage) != "" && application.Agents.PoolDigest(agent.key, second, secondImage) != ""
 	}, 5*time.Second, 10*time.Millisecond)
 	return &dispatchQueue{
-		t: t, application: application, agent: agent, slots: slots, assigned: map[uuid.UUID]protocol.Assign{},
+		t: t, application: application, agent: agent, slots: slots, commit: commit, assigned: map[uuid.UUID]protocol.Assign{},
 		projects: map[string]uuid.UUID{projectA: first, projectB: second},
 		requests: map[string]func() uuid.UUID{projectA: func() uuid.UUID { return requestRef(t, application, commit) }, projectB: requestSecond},
 	}

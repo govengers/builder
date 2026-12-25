@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/google/uuid"
@@ -77,14 +78,17 @@ func (d *AgentDispatch) splitSlots(slots *unitSlots, waiting []model.WaitingUnit
 		var more map[uuid.UUID]int
 		runs := map[uuid.UUID]int{} // never nil: assignGranted takes any number then
 		if d.takes(agent) {
-			routes := d.imageRoutes()
-			more, runs = d.queue.share(agent.freeSlots(), d.executingByProject(), without(waiting, quota), func(run *waitingRun) bool {
-				if !d.mayGo(run) {
+			routes, executing := d.imageRoutes(), d.executingByProject()
+			spare := d.spareFor(agent, executing)
+			d.queue.yielding, d.queue.bounded, d.queue.spare = d.yieldingByProject(), true, spare
+			more, runs = d.queue.share(agent.freeSlots(), executing, without(waiting, quota), func(run *waitingRun) bool {
+				if run.yields && spare <= 0 || !d.mayGo(run) {
 					return false
 				}
 				taker, _ := d.route(run, routes)
 				return taker == agent
 			})
+			d.queue.bounded = false
 		}
 		for project, count := range more {
 			quota[project] += count
@@ -189,4 +193,50 @@ func (d *AgentDispatch) countOffered(slots *unitSlots, project uuid.UUID, count 
 	if d.offered[project] == 0 {
 		delete(d.offered, project)
 	}
+}
+
+// yieldingByProject counts, of executingByProject, the runs that go last; the units a call holds
+// slots for are not told apart and count as other work until they are taken. The caller holds the
+// mutex.
+func (d *AgentDispatch) yieldingByProject() map[uuid.UUID]int {
+	yielding := map[uuid.UUID]int{}
+	for _, held := range d.running {
+		if held.yields {
+			yielding[held.project]++
+		}
+	}
+	for id, written := range d.writing {
+		if written.found != nil && written.found.Assignment != nil {
+			id = written.found.Assignment.ID
+		}
+		if _, running := d.running[id]; !running && written.yields {
+			yielding[written.project]++
+		}
+	}
+	return yielding
+}
+
+// mayYield says whether agent may be given the run now, as far as the parts to come decide: every
+// run but one that goes last. The caller holds the mutex.
+func (d *AgentDispatch) mayYield(run *waitingRun, agent *dispatchedAgent, executing map[uuid.UUID]int) bool {
+	return !run.yields || d.spareFor(agent, executing) > 0
+}
+
+// spareFor is how many places of agent work that goes last may take: none while the parts to come
+// of running split runs, of the projects the agent takes, are as many as the free places of the
+// agents that take work of one of those projects (B174). The places of all of them count, so a
+// fleet keeps as many free as there are parts to come, not as many on each agent. The caller holds
+// the mutex.
+func (d *AgentDispatch) spareFor(agent *dispatchedAgent, executing map[uuid.UUID]int) int {
+	owed, projects := d.queue.owed(executing, agent.takesProject)
+	if owed == 0 {
+		return math.MaxInt
+	}
+	free := 0
+	for _, other := range d.agents {
+		if d.takes(other) && slices.ContainsFunc(projects, other.takesProject) {
+			free += other.freeSlots()
+		}
+	}
+	return max(free-owed, 0)
 }

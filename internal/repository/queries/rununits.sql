@@ -52,23 +52,23 @@ LIMIT @maximum;
 
 -- name: ListWaitingUnits :many
 -- What the named units runs have waiting for a slot, by project and apart for the runs that go
--- first and the others (B174), the longest waiting first (B139). The runs are those the dispatch
+-- first, the others and those that go last (B174), the longest waiting first (B139). The runs are those the dispatch
 -- knows the agent may take: read by primary key.
-SELECT run.project_id, run.first_in_project, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
+SELECT run.project_id, run.first_in_project, run.last_of_all, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
 FROM run_units AS unit
 JOIN runs AS run ON run.id = unit.run_id
 WHERE unit.state = 'queued' AND run.state = 'running' AND run.id = ANY(@runs::uuid[])
-GROUP BY run.project_id, run.first_in_project
-ORDER BY since, run.project_id, run.first_in_project;
+GROUP BY run.project_id, run.first_in_project, run.last_of_all
+ORDER BY since, run.project_id, run.first_in_project, run.last_of_all;
 
 -- name: ListRunsToHandOut :many
 -- Of the named runs those a hand-out takes units of, at most free of each project of the quota:
 -- each has a unit waiting, so these fill it. In the order their units go out (B124), by the time
 -- they were queued, a run with a red unit as if queued red_penalty later, a first run as if queued
--- first_lead earlier (B174). The quota per project is enough for units of first runs and others
--- apart: the dispatch counts them in this same order.
+-- first_lead earlier (B174); the runs that go last come after all others. The quota per project is
+-- enough for the units of all of them: the dispatch counts them in this same order.
 WITH open AS (
-    SELECT run.id, run.project_id, coalesce(run.queued_at, run.created_at)
+    SELECT run.id, run.project_id, run.last_of_all, coalesce(run.queued_at, run.created_at)
         + CASE WHEN EXISTS (SELECT FROM run_units AS red WHERE red.run_id = run.id AND red.outcome = 'red')
             THEN make_interval(secs => @red_penalty_seconds::double precision) ELSE interval '0' END
         - CASE WHEN run.first_in_project THEN make_interval(secs => @first_lead_seconds::double precision) ELSE interval '0' END AS since
@@ -77,12 +77,12 @@ WITH open AS (
         AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
 )
 SELECT ranked.id
-FROM (SELECT open.*, row_number() OVER (PARTITION BY open.project_id ORDER BY open.since, open.id) AS place FROM open) AS ranked
+FROM (SELECT open.*, row_number() OVER (PARTITION BY open.project_id ORDER BY open.last_of_all, open.since, open.id) AS place FROM open) AS ranked
 -- two unnests in one select list go row by row together (sqlc knows no unnest of two arrays)
 JOIN (SELECT unnest(@projects::uuid[]) AS project_id, unnest(@free::bigint[]) AS free) AS quota
     ON quota.project_id = ranked.project_id
 WHERE ranked.place <= quota.free
-ORDER BY ranked.since, ranked.id;
+ORDER BY ranked.last_of_all, ranked.since, ranked.id;
 
 -- name: HasAssignedRunUnit :one
 -- Whether the record holds a unit of the run assigned: its agent's grace and backstops see to the

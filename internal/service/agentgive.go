@@ -119,7 +119,7 @@ func (d *AgentDispatch) registerRun(run model.Run, key uuid.UUID) bool {
 		d.rebindCopy(run.ID, key, current.fence, fence)
 	}
 	d.taken(run.ID)
-	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID}
+	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID, yields: run.Last}
 	if d.commands == nil {
 		d.commands = map[uuid.UUID]model.Run{}
 	}
@@ -196,7 +196,7 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		run, found = d.unitRuns[assignment.Run]
 	}
 	// A build and each unit occupy a slot: each counts for its run's project (B139).
-	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
+	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID, yields: run.Last}
 	d.running[assignment.ID] = owner
 	d.claimLog(assignment.ID, owner, assignment.Fence) // before its assign goes out (B128)
 	found = found && !d.over(assignment.Run)

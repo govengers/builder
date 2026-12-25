@@ -175,11 +175,13 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 }
 
 // dispatcherParts is the PartsService of a dispatcher of options, whose agents say which logs are
-// still owed.
-func dispatcherParts(options *DispatcherOptions, logOwed func(run uuid.UUID) bool) (*PartsService, error) {
+// still owed and are told what split runs have still to bring.
+func dispatcherParts(options *DispatcherOptions, agents func() Agents) (*PartsService, error) {
 	return NewPartsService(&PartsServiceOptions{
 		Mender:     options.Mender,
-		RunService: options.RunService, Remote: options.IntakeService.remote, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
+		LogOwed:    func(run uuid.UUID) bool { return agents().OwesLog(run) },
+		Coming:     func(split model.Run, unqueued int, queued []uuid.UUID) { agents().Coming(split, unqueued, queued) },
+		RunService: options.RunService, Remote: options.IntakeService.remote, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership,
 	})
 }
 
@@ -192,7 +194,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	}
 	var dispatcher *Dispatcher
 	// the agents are set below, before any run is merged
-	parts, err := dispatcherParts(options, func(run uuid.UUID) bool { return dispatcher.agents.OwesLog(run) })
+	parts, err := dispatcherParts(options, func() Agents { return dispatcher.agents })
 	if err != nil {
 		return nil, err
 	}

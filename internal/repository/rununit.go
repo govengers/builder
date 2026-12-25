@@ -216,7 +216,7 @@ func (r *RunUnitRepository) Waiting(ctx context.Context, runs []uuid.UUID) ([]mo
 	}
 	waiting := make([]model.WaitingUnits, len(rows))
 	for index, row := range rows {
-		waiting[index] = model.WaitingUnits{Project: row.ProjectID, Units: int(row.Units), Since: row.Since, First: row.FirstInProject}
+		waiting[index] = model.WaitingUnits{Project: row.ProjectID, Units: int(row.Units), Since: row.Since, First: row.FirstInProject, Last: row.LastOfAll}
 	}
 	return waiting, nil
 }

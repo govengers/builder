@@ -86,6 +86,7 @@ const facts = computed(() => {
       : []),
     ...(current.fresh ? [['Fresh', 'executed whatever the record holds'] as const] : []),
     ...(current.first ? [['First', 'goes first within its project'] as const] : []),
+    ...(current.last ? [['Last', 'runs only when nothing else waits'] as const] : []),
     ...(current.filesPrunedAt === null ? [] : [['Files pruned', formatDateTime(current.filesPrunedAt)] as const]),
     ...(current.maintenanceUntil === null || current.state !== 'waiting'
       ? []
