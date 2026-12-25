@@ -385,7 +385,7 @@ func assertNextRunTakesTheSlot(t *testing.T, setup unitsRunSetup, plan *planOf) 
 	setup.agent.Read(protocol.TypeAssign, &assign)
 	require.Equal(t, next, assign.Run, "the next run takes the slot")
 	require.Equal(t, protocol.KindCommand, assign.Kind)
-	time.Sleep(2 * time.Second) // twice the dispatch's retry of a failed write
+	time.Sleep(5 * time.Second) //nolint:forbidigo // no event says that no retry of a failed write follows: several of its periods
 	plan.mutex.Lock()
 	defer plan.mutex.Unlock()
 	require.Equal(t, 1, plan.builds, "the ended run is never tried again")

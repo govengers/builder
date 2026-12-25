@@ -379,7 +379,7 @@ func TestACountOutOfTimeRefusesNothingAfterTheResume(t *testing.T) {
 	trees := &overdueTrees{ended: make(chan struct{}), release: make(chan struct{})}
 	letGo := sync.OnceFunc(func() { close(trees.release) })
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		Idle: true, RecoveryTimeout: time.Second, CountTimeout: heldCountTimeout,
+		Idle: true, RecoveryTimeout: 5 * time.Second, CountTimeout: heldCountTimeout,
 		Trees: func(remote *git.Repositories) service.Trees {
 			trees.Repositories = remote
 			return trees

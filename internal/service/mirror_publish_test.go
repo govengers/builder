@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -382,51 +383,55 @@ func TestOnlyAProtectedBranchsMoveIsWalkedAndWithdrawn(t *testing.T) {
 }
 
 func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
-	locks := service.NewProjectLocks()
-	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), importing: make(chan struct{})}
-	listed := map[string]string{"main": "a"}
-	publication := publication(service.MirrorStepProtected, listed, listed)
-	publisher := newLockingPublisher(t, store, locks)
-	done := make(chan error, 1)
-	go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
+	synctest.Test(t, func(t *testing.T) {
+		locks := service.NewProjectLocks()
+		store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), importing: make(chan struct{})}
+		listed := map[string]string{"main": "a"}
+		publication := publication(service.MirrorStepProtected, listed, listed)
+		publisher := newLockingPublisher(t, store, locks)
+		done := make(chan error, 1)
+		go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
 
-	time.Sleep(50 * time.Millisecond) // the publication waits for its hold
-	free := make(chan struct{})
-	go func() { mustLock(locks, publication.Project)(); close(free) }()
-	select {
-	case <-free:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the publication holds the project's lock while it waits for its hold")
-	}
+		synctest.Wait() // the publication waits
+		free := make(chan struct{})
+		go func() { mustLock(locks, publication.Project)(); close(free) }()
+		select {
+		case <-free:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the publication holds the project's lock while it waits for its hold")
+		}
 
-	unlock := mustLock(locks, publication.Project)
-	close(store.holdUntil)
-	testapplication.Receive(t, store.importing, testapplication.AwaitDeadline, "store.importing")
-	time.Sleep(50 * time.Millisecond)
-	require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
-	unlock()
-	require.NoError(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"))
-	require.Equal(t, []string{"hold", "import", "transaction", "release"}, store.recorded())
+		unlock := mustLock(locks, publication.Project)
+		close(store.holdUntil)
+		testapplication.Receive(t, store.importing, testapplication.AwaitDeadline, "store.importing")
+		synctest.Wait() // the publication waits
+		require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
+		unlock()
+		require.NoError(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"))
+		require.Equal(t, []string{"hold", "import", "transaction", "release"}, store.recorded())
+	})
 }
 
 func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *testing.T) {
-	locks := service.NewProjectLocks()
-	store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
-	publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
-	ctx, cancel := context.WithCancel(t.Context())
-	unlock := mustLock(locks, publication.Project)
-	done := make(chan error, 1)
-	go func() {
-		_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
-		done <- err
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		locks := service.NewProjectLocks()
+		store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
+		publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		unlock := mustLock(locks, publication.Project)
+		done := make(chan error, 1)
+		go func() {
+			_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
+			done <- err
+		}()
 
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	unlock()
+		synctest.Wait() // the publication waits
+		cancel()
+		unlock()
 
-	require.ErrorIs(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"), context.Canceled)
-	require.Empty(t, store.recorded())
+		require.ErrorIs(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"), context.Canceled)
+		require.Empty(t, store.recorded())
+	})
 }
 
 func TestAnUnprotectedBranchsDeletionWithdrawsNoTrust(t *testing.T) {
@@ -467,20 +472,22 @@ func TestAnUnchangedStepTakesNoHold(t *testing.T) {
 }
 
 func TestProjectLocksSerialiseAProjectOnly(t *testing.T) {
-	locks := service.NewProjectLocks()
-	project, other := uuid.New(), uuid.New()
-	unlock := mustLock(locks, project)
-	mustLock(locks, other)() // another project's lock is free
+	synctest.Test(t, func(t *testing.T) {
+		locks := service.NewProjectLocks()
+		project, other := uuid.New(), uuid.New()
+		unlock := mustLock(locks, project)
+		mustLock(locks, other)() // another project's lock is free
 
-	taken := make(chan struct{})
-	go func() { mustLock(locks, project)(); close(taken) }()
-	select {
-	case <-taken:
-		t.Fatal("the project's lock was taken twice")
-	case <-time.After(50 * time.Millisecond):
-	}
-	unlock()
-	testapplication.Receive(t, taken, testapplication.AwaitDeadline, "taken")
+		taken := make(chan struct{})
+		go func() { mustLock(locks, project)(); close(taken) }()
+		select {
+		case <-taken:
+			t.Fatal("the project's lock was taken twice")
+		case <-time.After(time.Hour): // the bubble's: it passes once the second taker waits
+		}
+		unlock()
+		testapplication.Receive(t, taken, testapplication.AwaitDeadline, "taken")
+	})
 }
 
 func TestAFailedFirstTransactionKeepsTheWithdrawal(t *testing.T) {
@@ -536,7 +543,7 @@ func TestACollectionWindowDuringAPublicationIsBusy(t *testing.T) {
 	require.Equal(t, model.CollectionBusy, window.collection.Result, "the publication holds the objects (B117's hold 3)")
 	require.Equal(t, []string{"release/9"}, published.Deleted)
 	after := repositories.Collect(t.Context(), project, model.CollectOptions{
-		Drain: 300 * time.Millisecond, Bound: func(int64) time.Duration { return time.Minute },
+		Drain: time.Minute, Bound: func(int64) time.Duration { return time.Minute },
 		Admit: func(context.Context, int64, int64) (func(), error) { return func() {}, nil },
 	})
 	require.Equal(t, model.CollectionCollected, after.Result, "the hold ends with the publication: %v", after.Reason)

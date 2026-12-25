@@ -113,7 +113,7 @@ func (h *heldCommits) landAndLose(t *testing.T, query string, arguments ...any) 
 		select { // the commit waits for nothing the test holds; it lands within moments
 		case <-ctx.Done():
 			t.Fatal("the held commit never landed")
-		case <-time.After(10 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the pace of a look
 		}
 	}
 	socket.fail()
@@ -462,7 +462,7 @@ func awaitALockWait(application *testapplication.Application) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		case <-time.After(5 * time.Millisecond): //nolint:forbidigo // the pace of a look
 		}
 	}
 }

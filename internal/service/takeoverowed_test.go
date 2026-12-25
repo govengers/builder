@@ -206,7 +206,7 @@ func TestAPausedServerSettlesNothing(t *testing.T) {
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 
 	agent.SendLog(protocol.LogBytes{Assignment: id, Fence: assign.Fence, Offset: 4, Data: []byte(" bytes")})
-	_, err := agent.Next(time.Second)
+	_, err := agent.Next(noEventWait) // no event says that no frame is still to come
 
 	require.ErrorIs(t, err, testapplication.ErrNoFrame)
 	resumes <- struct{}{} // the resume closes the connection (B162)

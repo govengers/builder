@@ -42,11 +42,15 @@ func TestSlotsTheSourceLeavesGoToTheQueuedRuns(t *testing.T) {
 		defer plan.mutex.Unlock()
 		return plan.nexts
 	}
-	require.Eventually(t, func() bool {
-		before := asked()
-		time.Sleep(500 * time.Millisecond)
-		return before == asked()
-	}, 10*time.Second, 10*time.Millisecond, "nothing happens any more, so the source is not asked again")
+	// no call of the source is under way, nor is another to follow one
+	require.Eventually(t, func() bool { return setup.application.Execution.Dispatcher.OffersInFlight() == 0 },
+		testapplication.AwaitDeadline, 5*time.Millisecond)
+	before := asked()
+	setup.agent.AwaitTaken()
+	require.Equal(t, before, asked(), "the source is not asked again for them")
+	time.Sleep(noEventWait) //nolint:forbidigo // no event says that no timer asks the source again
+	require.Equal(t, before, asked(), "nor later")
+	require.Zero(t, setup.application.Execution.Dispatcher.OffersInFlight())
 }
 
 // A cancel ends the run's units on the agent in its own transaction, so it waits for one that is
@@ -69,10 +73,11 @@ func TestACancelGivesTheUnitsUpInItsTransaction(t *testing.T) {
 		_, err := client.CancelRun(t.Context(), apiclient.CancelRunParameters{ID: setup.run}, nil)
 		cancelled <- err
 	}()
+	awaitLockWaiter(t, connect(t, application.Pool.Config().ConnString()))
 	select {
 	case err := <-cancelled:
 		t.Fatalf("cancelled while its unit is being written: %v", err)
-	case <-time.After(time.Second):
+	default:
 	}
 	require.NoError(t, writing.Rollback(t.Context()))
 	require.NoError(t, <-cancelled)
@@ -180,7 +185,7 @@ func TestACancelThatMeetsTheBuildsEndCancelsTheRun(t *testing.T) {
 		_, err := client.CancelRun(t.Context(), apiclient.CancelRunParameters{ID: setup.run}, nil)
 		cancelled <- err
 	}()
-	time.Sleep(time.Second) // the cancel waits for the row
+	awaitLockWaiter(t, connect(t, application.Pool.Config().ConnString())) // the cancel waits for the row
 	require.NoError(t, ending.Commit(t.Context()))
 
 	require.NoError(t, <-cancelled)

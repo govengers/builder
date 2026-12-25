@@ -55,6 +55,21 @@ func requireQueued(t *testing.T, application *testapplication.Application, run u
 	require.Equal(t, model.RunStateQueued, awaitRun(t, application, run, func(model.Run) bool { return true }).State)
 }
 
+// requireStillWaiting requires that run waits though the dispatch looked at it with all that agent
+// sent: once it waits there, a report of the agent's slots has it looked at again, and the counts
+// show the walk's decision at once, before any write of it.
+func requireStillWaiting(t *testing.T, application *testapplication.Application, agent *testapplication.FakeAgent, run uuid.UUID) {
+	t.Helper()
+	waits := func() bool {
+		_, waiting := application.Execution.Dispatcher.Counts()
+		return waiting == 1
+	}
+	require.Eventually(t, waits, testapplication.AwaitDeadline, 5*time.Millisecond)
+	agent.AwaitTaken()
+	require.True(t, waits())
+	requireQueued(t, application, run)
+}
+
 // secondProject is a project "other" of secondImage, and a run of it.
 func secondProject(t *testing.T, application *testapplication.Application) (uuid.UUID, func() uuid.UUID) {
 	t.Helper()
@@ -143,8 +158,7 @@ func TestAReportThatArrivesAssignsTheWaitingRun(t *testing.T) {
 
 	agent := connectAnswerAgent(t, application, "agent-1")
 	agent.Capacity(1, 1, 0)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
-	requireQueued(t, application, run)
+	requireStillWaiting(t, application, agent.FakeAgent, run)
 
 	agent.holds(t, application, projectID, firstImage)
 	agent.assigned(t, run)
@@ -167,8 +181,7 @@ func TestAReconnectWithoutAReportSendsNoRunElsewhere(t *testing.T) {
 	holder.FakeAgent, holder.welcome = back, back.Hello(holder.hello)
 	require.Empty(t, application.Agents.PoolDigest(holder.key, projectID, firstImage), "the report was the former connection's")
 	holder.Capacity(1, 1, 0)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
-	requireQueued(t, application, run)
+	requireStillWaiting(t, application, holder.FakeAgent, run)
 
 	holder.holds(t, application, projectID, firstImage)
 	holder.assigned(t, run)
@@ -219,8 +232,7 @@ func TestAChangedProjectImageLeavesAQueuedRunItsAgent(t *testing.T) {
 	other := connectAnswerAgent(t, application, "agent-2")
 	other.holds(t, application, projectID, secondImage)
 	other.Capacity(1, 1, 0)
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
-	requireQueued(t, application, run)
+	requireStillWaiting(t, application, other.FakeAgent, run)
 	holder.Capacity(1, 1, 0)
 	assign := holder.assigned(t, run)
 	require.Equal(t, firstImage, assign.Image)

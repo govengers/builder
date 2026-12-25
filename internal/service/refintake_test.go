@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
-	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -129,7 +129,7 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 	select {
 	case <-trees.walking:
 		t.Fatalf("more than %d counts at once", service.CountsAtOnce)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(noEventWait): //nolint:forbidigo // no event says that a count waits for a free one
 	}
 	require.Eventually(t, func() bool { return application.Pool.Stat().AcquiredConns() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"the held counts and those waiting for a free count hold no connection")
@@ -272,12 +272,12 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 // A push's count that the taking's window cuts before its own timeout (one that got its slot
 // late, on a busy server) is no count out of time: the push is kept and counted later with its
 // whole timeout (B92). The count holds until the window cuts it; the later intake's count walks
-// at once (review of PR #30). The keep has the window's last 3 s.
+// at once (review of PR #30). The count has the window's first second, the keep the rest.
 func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
 	t.Parallel()
 	trees := &windowTrees{holdFirst: true, deadline: make(chan time.Time, 1)}
 	application := testapplication.NewWithExecution(t, postgres, windowed(trees, testapplication.ExecutionOptions{
-		CountTimeout: heldCountTimeout, RecoveryTimeout: 4 * time.Second, KeepReserve: 3 * time.Second,
+		CountTimeout: heldCountTimeout, RecoveryTimeout: time.Minute, KeepReserve: time.Minute - time.Second,
 	}))
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -364,28 +364,52 @@ func TestACountItsCallersDeadlineCutIsNotAnotherRunsAnswer(t *testing.T) {
 	require.NotNil(t, taken.TreeTotals)
 }
 
-// hungTrees answers no walk before its context ends.
-type hungTrees struct{ *git.Repositories }
+// hungTrees answers no walk before its context ends, which the walk brings about.
+type hungTrees struct {
+	*git.Repositories
+	runOut func()
+}
 
 func (h hungTrees) Walk(ctx context.Context, _ uuid.UUID, _ string, _ model.TreeBounds) (model.TreeTotals, error) {
+	h.runOut()
 	<-ctx.Done()
 	return model.TreeTotals{}, ctx.Err()
+}
+
+// outOfTime is a context that ends as a bound without a deadline does, when the test says so.
+type outOfTime struct {
+	context.Context //nolint:containedctx // it is a context
+	done            chan struct{}
+}
+
+func (o outOfTime) Done() <-chan struct{} { return o.done }
+
+// String names what it wraps, by which the watch over unbounded statements knows the bound.
+func (o outOfTime) String() string { return fmt.Sprintf("%T", o.Context) }
+
+func (o outOfTime) Err() error {
+	select {
+	case <-o.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
 
 // A count cut by a bound its caller has without a deadline ran out of the caller's time, not of
 // its own: the run says how long it had, never the count's timeout, which did not pass.
 func TestACountCutByItsCallersBoundDoesNotNameTheCountsTimeout(t *testing.T) {
 	t.Parallel()
+	done := make(chan struct{})
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		Idle: true, CountTimeout: heldCountTimeout,
-		Trees: func(remote *git.Repositories) service.Trees { return hungTrees{remote} },
+		Trees: func(remote *git.Repositories) service.Trees {
+			return hungTrees{remote, sync.OnceFunc(func() { close(done) })}
+		},
 	})
 	_, commit := project(t, application)
 	waiting := requestWaiting(t, application, commit)
-	ctx, cancel := database.BoundContext(t.Context(), 2*time.Second)
-	defer cancel()
-
-	_, err := application.Execution.Intake.Reconcile(ctx, waiting)
+	_, err := application.Execution.Intake.Reconcile(outOfTime{context.WithoutCancel(t.Context()), done}, waiting)
 
 	require.NoError(t, err)
 	ended, err := application.Runs.ByID(t.Context(), waiting.ID)
@@ -543,10 +567,16 @@ type scriptedTrees struct {
 	instant bool
 	// heldFail makes a held walk fail once released; heldPanic makes it panic.
 	heldFail, heldPanic bool
+	// deadlines, when set, gets the deadline of each walk as it begins.
+	deadlines chan time.Time
 }
 
 func (s *scriptedTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
 	walk := s.walks.Add(1)
+	if s.deadlines != nil {
+		deadline, _ := ctx.Deadline()
+		s.deadlines <- deadline
+	}
 	switch {
 	case walk <= s.held:
 		select {
@@ -590,9 +620,10 @@ func requestWaiting(t *testing.T, application *testapplication.Application, comm
 // into their timeout, a run's own count still gets its whole time (review of W8c).
 func TestTheWaitForAFreeCountTakesNothingOfACountsTime(t *testing.T) {
 	t.Parallel()
-	trees := &scriptedTrees{held: service.CountsAtOnce, instant: true}
+	trees := &scriptedTrees{held: service.CountsAtOnce, instant: true, deadlines: make(chan time.Time, service.CountsAtOnce+1)}
+	const countTimeout = 10 * time.Second
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		Idle: true, CountTimeout: 300 * time.Millisecond,
+		Idle: true, CountTimeout: countTimeout,
 	}))
 	projectID, _ := project(t, application)
 	runs := make([]model.Run, service.CountsAtOnce+1)
@@ -612,6 +643,14 @@ func TestTheWaitForAFreeCountTakesNothingOfACountsTime(t *testing.T) {
 	last, err := application.Runs.ByID(t.Context(), runs[service.CountsAtOnce].ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, last.State, "counted in its own time, once a count was free")
+	// A count was free once a held one had run out, at its deadline: the last count, begun after
+	// that, has its whole timeout from then on.
+	deadlines := make([]time.Time, service.CountsAtOnce+1)
+	for index := range deadlines {
+		deadlines[index] = testapplication.Receive(t, trees.deadlines, testapplication.AwaitDeadline, "trees.deadlines")
+	}
+	first := slices.MinFunc(deadlines[:service.CountsAtOnce], time.Time.Compare)
+	require.False(t, deadlines[service.CountsAtOnce].Before(first.Add(countTimeout)), "the wait took of the count's time")
 	for _, run := range runs[:service.CountsAtOnce] {
 		held, err := application.Runs.ByID(t.Context(), run.ID)
 		require.NoError(t, err)
@@ -784,7 +823,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second, CountTimeout: heldCountTimeout,
+		RecoveryTimeout: 10 * time.Second, KeepReserve: 9 * time.Second, CountTimeout: heldCountTimeout,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
 			return failingKeeps{Repositories: remote, deadlines: deadlines, read: &sync.Map{}}
 		},

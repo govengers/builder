@@ -353,10 +353,11 @@ func TestNoUnitIsHandedOutDuringACancel(t *testing.T) {
 						return model.Assignment{}, errors.New("a unit of a cancelled run")
 					})
 			}()
+			awaitLockWaiter(t, connect(t, fixture.application.Pool.Config().ConnString()))
 			select {
 			case err := <-handed:
 				return fmt.Errorf("the hand-out did not wait for the cancel: %w", errors.Join(err, errEarly))
-			case <-time.After(time.Second):
+			default:
 			}
 			if err := fixture.planner.RunCancelled(ctx, cancelled); err != nil {
 				return err

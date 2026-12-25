@@ -8,7 +8,6 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
-	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -114,7 +113,7 @@ func (d *AgentDispatch) movedOff(ctx context.Context, run model.Run, key uuid.UU
 // announceMoved announces the run queued off its agent, the try-th time, and tries again after a
 // backoff until it landed or period is over: nothing else reads a queued run unprompted.
 func (d *AgentDispatch) announceMoved(ctx context.Context, period uint64, run uuid.UUID, try int) {
-	announcing, cancel := database.BoundContext(ctx, d.attemptTimeout)
+	announcing, cancel := d.announcingWithin(ctx, d.attemptTimeout)
 	defer cancel()
 	err := d.runs.AnnounceQueued(announcing, run)
 	if err == nil {
