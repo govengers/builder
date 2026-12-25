@@ -171,12 +171,16 @@ part-build:
     mkdir -p sandbox
     go test -c -race -ldflags="-s -w" -o sandbox/service.test ./internal/service
 
+# How many tests of internal/service part-service-built runs at once: they mostly wait, for the database,
+# a process or a time, and leave most of a sandbox's processors idle at one test a processor, go's own number
+service_parallel := "16"
+
 # part-service by the program the part `build` left, which is where the part that needs it finds it. The tree of such a
 # part will hold only hack/service-inputs: a shard whose tests open another file of the repository is red, and the file is
 # added there. part-service stays until the project's recipe on the server needs `build`
 part-service-built binary="/opt/builder/inputs/build/sandbox/service.test":
     mkdir -p sandbox
-    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json -test.parallel={{service_parallel}}
     "{{just_executable()}}" test-budget sandbox/service.json
 
 # Every other package's unit tests
