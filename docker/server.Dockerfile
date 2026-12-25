@@ -18,7 +18,7 @@ RUN bunx vue-tsc --noEmit -p tsconfig.json && bunx vite build --outDir /out/dist
 # The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go
 # build. The Alpine variant: CI's builder is empty at every run, so the base is pulled every time, and this one is
 # 68 MiB to the Debian one's 298 MiB (a static binary does not care which C library the builder has).
-FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 # A deviation from DEP-002 (should): no `go mod download` layer and no COPY of the source. `go mod download`
 # fetches every module of go.mod, the tools' included (sqlc, oasdiff, govulncheck: 1.1 GB), while the server
