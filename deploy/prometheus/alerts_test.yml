@@ -347,3 +347,24 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, job: builder, project: demo}
             exp_annotations: {summary: "project demo's mirror of its protected branches has been stale for 2m 0s"}
+
+  # each installation is under the limit, the two together are over it: neither is told. A quantile of two
+  # lies between theirs and lost runs have no limit above 0, so only these two sums can do that.
+  - name: two installations under the limit that are over it only together
+    interval: 1m
+    input_series:
+      - series: 'builder_sandbox_failures_total{job="builder",instance="a",class="image"}'
+        values: "0x5 2x10"
+      - series: 'builder_sandbox_failures_total{job="other",instance="b",class="image"}'
+        values: "0x5 2x10"
+      - series: 'builder_origin_fetches_total{job="builder",instance="a",step="protected",outcome="failed"}'
+        values: "0x5 4x10"
+      - series: 'builder_origin_fetches_total{job="other",instance="b",step="protected",outcome="failed"}'
+        values: "0x5 4x10"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BuilderRunsErrored
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BuilderOriginFetchesFailing
+        exp_alerts: []
