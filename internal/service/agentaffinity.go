@@ -97,18 +97,23 @@ func affinityOutcome(last, chosen uuid.UUID) string {
 // part that others need, apart the places busier each agent counts for any other run
 // (agentplacement.go).
 type choice struct {
-	needed       bool
-	apart        map[uuid.UUID]int
-	freest, last *dispatchedAgent
-	leastBusy    int
+	needed bool
+	apart  map[uuid.UUID]int
+	// open and restricted are the freest of the agents of each kind (B158).
+	open, restricted, last *dispatchedAgent
+	leastBusy              int
 }
 
 // consider adds an agent that takes the run; last is the one that last executed its key.
 func (c *choice) consider(agent *dispatchedAgent, last uuid.UUID) {
-	if c.freest == nil || c.busy(agent) < c.leastBusy {
+	if (c.open == nil && c.restricted == nil) || c.busy(agent) < c.leastBusy {
 		c.leastBusy = c.busy(agent)
 	}
-	c.freest = freer(c.freest, agent, c.apart)
+	if agent.restricted() {
+		c.restricted = freer(c.restricted, agent, c.apart)
+	} else {
+		c.open = freer(c.open, agent, c.apart)
+	}
 	if agent.key == last {
 		c.last = agent
 	}
@@ -133,5 +138,17 @@ func (c choice) agent() *dispatchedAgent {
 	if c.last != nil && c.keeps() {
 		return c.last
 	}
-	return c.freest
+	return c.freest()
+}
+
+// freest is the one of the two kinds' freest agents with more free slots, of equal ones the
+// restricted one, which leaves an open agent's slot to the projects the restricted one does not
+// take (B158). Across the kinds no place counts apart: it must not send a part to an open agent
+// while restricted ones are free. Comparing the two winners, not each pair, keeps the choice
+// independent of the order the agents are seen in.
+func (c choice) freest() *dispatchedAgent {
+	if c.open == nil || c.restricted != nil && c.restricted.freeSlots() >= c.open.freeSlots() {
+		return c.restricted
+	}
+	return c.open
 }

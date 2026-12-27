@@ -215,8 +215,10 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
-	// prepares is set on a writing entry of a part that others need.
+	// prepares is set on a writing entry of a part that others need, session on every writing
+	// entry: the agent's it is written for.
 	prepares bool
+	session  uuid.UUID
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
 	// generation is that of the log of a holder set aside by a pause: its assignment, which says
@@ -1098,7 +1100,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
-		d.writing[next.run] = next.writtenTo(agent.key)
+		d.writing[next.run] = next.writtenTo(agent)
 		d.inflight[agent.key]++
 		go d.write(d.leadingContext(), agent, next, d.period)
 		taken++

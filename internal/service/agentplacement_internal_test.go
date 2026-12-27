@@ -36,7 +36,7 @@ func newPlacement(needed bool) (placement, waitingRun) {
 func (p placement) runs(agent *dispatchedAgent, needed bool) {
 	id := uuid.New()
 	p.running[id] = dispatched{agent: agent.key}
-	p.commands[id] = model.Run{ID: id, Files: model.PartFiles{Prepares: needed}}
+	p.commands[id] = model.Run{ID: id, Files: model.PartFiles{Prepares: needed}, Assignment: &model.Assignment{Session: agent.session}}
 }
 
 func (p placement) picked(run waitingRun) *dispatchedAgent {
@@ -108,11 +108,11 @@ func TestANeededPartCountsWhileItsAssignmentIsWritten(t *testing.T) {
 	t.Parallel()
 	placed, run := newPlacement(true)
 	id := uuid.New()
-	placed.writing[id] = run.writtenTo(placed.warm.key)
+	placed.writing[id] = run.writtenTo(placed.warm)
 	require.Equal(t, map[uuid.UUID]int{placed.warm.key: 4}, placed.placesApart())
 
 	placed.running[id] = dispatched{agent: placed.warm.key}
-	placed.commands[id] = model.Run{ID: id, Files: model.PartFiles{Prepares: true}}
+	placed.commands[id] = model.Run{ID: id, Files: model.PartFiles{Prepares: true}, Assignment: &model.Assignment{Session: placed.warm.session}}
 	require.Equal(t, map[uuid.UUID]int{placed.warm.key: 4}, placed.placesApart())
 }
 
@@ -138,7 +138,7 @@ func TestNoRunWaitsForThePlacesApartOfANeededPart(t *testing.T) {
 func TestAnAssignmentTakenFromTheRecordCountsItsNeededPart(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
-	run := model.Run{ID: uuid.New(), Files: model.PartFiles{Prepares: true}, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}}
+	run := model.Run{ID: uuid.New(), Files: model.PartFiles{Prepares: true}, AgentID: &agent.key, Assignment: &model.Assignment{Session: agent.session, Fence: 1}}
 	plain := model.Run{ID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}}
 
 	dispatch.mutex.Lock()
@@ -186,4 +186,50 @@ func TestTheWalkCountsANeededPartAsSoonAsItGivesItAway(t *testing.T) {
 
 	require.Equal(t, 1, taken)
 	require.Equal(t, map[uuid.UUID]int{agent.key: 4}, apart)
+}
+
+// A part cancelled while its assignment is written is never sent: it counts no places.
+func TestANeededPartEndedWhileWrittenCountsNoPlaces(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(true)
+	id := uuid.New()
+	placed.writing[id] = run.writtenTo(placed.warm)
+	placed.ended = map[uuid.UUID]bool{id: true}
+
+	require.Empty(t, placed.placesApart())
+}
+
+// An agent that restarted does not run its former session's parts while they are given up.
+func TestAFormerSessionsNeededPartCountsNoPlaces(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(true)
+	placed.warm.session = uuid.New()
+	placed.runs(placed.warm, true)
+	id := uuid.New()
+	placed.writing[id] = run.writtenTo(placed.warm)
+
+	placed.warm.session = uuid.New()
+	require.Empty(t, placed.placesApart())
+}
+
+// Between a restricted and an open agent the free slots count as they are: the places apart only
+// rank agents of one kind, in whatever order they are seen (B155, B158).
+func TestPlacesApartDoNotOutrankARestrictedAgent(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(false)
+	restricted := placed.connect(3, 6)
+	restricted.scope = only("own")
+	run.projectName = "own"
+	placed.reports(restricted, map[string]string{routedImage: "sha256:a"})
+	placed.runs(restricted, true)
+	placed.warm.free, placed.other.free = 6, 5
+	for range 50 {
+		require.Same(t, restricted, placed.picked(run), "6 free slots each: the restricted one")
+	}
+
+	placed.runs(placed.warm, true)
+	placed.other.free = 7
+	for range 50 {
+		require.Same(t, placed.other, placed.picked(run), "7 free slots against 6")
+	}
 }

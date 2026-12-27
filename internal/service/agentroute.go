@@ -201,25 +201,15 @@ func (d *AgentDispatch) anyTakes() bool {
 	return false
 }
 
-// freer answers the agent of the two with more free slots, each less the places apart counts it
-// busier; of equal ones the restricted one, which
-// leaves an open agent's slot to the projects the restricted one does not take (B158), then by key,
-// so the choice is stable. best may be nil.
+// freer answers the agent of the two, both restricted or both open, with more free slots, each
+// less the places apart counts it busier; of equal ones by key, so the choice is stable. best may
+// be nil.
 func freer(best, agent *dispatchedAgent, apart map[uuid.UUID]int) *dispatchedAgent {
 	if best == nil {
 		return agent
 	}
 	free, bestFree := agent.freeSlots()-apart[agent.key], best.freeSlots()-apart[best.key]
-	switch {
-	case free != bestFree:
-		if free < bestFree {
-			return best
-		}
-	case agent.restricted() != best.restricted():
-		if best.restricted() {
-			return best
-		}
-	case bytes.Compare(agent.key[:], best.key[:]) > 0:
+	if free < bestFree || free == bestFree && bytes.Compare(agent.key[:], best.key[:]) > 0 {
 		return best
 	}
 	return agent
