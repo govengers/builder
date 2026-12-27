@@ -257,6 +257,7 @@ func TestASandboxIsAPodOnTheAgentsNode(t *testing.T) {
 	require.Equal(t, "registry.example.com/team/sandbox@"+digest, container.Image)
 	require.Equal(t, []string{"/opt/builder/builder", "runner"}, container.Command)
 	require.Equal(t, "$$(HOME)", container.Env[1].Value, "a value is not expanded")
+	require.Equal(t, "/workspace", container.WorkingDir, "never the image's own")
 	require.False(t, *container.SecurityContext.AllowPrivilegeEscalation)
 	require.Equal(t, []corev1.Capability{"ALL"}, container.SecurityContext.Capabilities.Drop)
 	require.Equal(t, "100m", container.Resources.Requests.Cpu().String())

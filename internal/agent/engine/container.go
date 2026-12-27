@@ -113,7 +113,7 @@ func (e *Engine) CreateContainer(ctx context.Context, spec containers.ContainerS
 	options := client.ContainerCreateOptions{
 		Name: spec.Name,
 		Config: &container.Config{
-			Image: spec.Image, User: spec.User, Env: spec.Env, Entrypoint: spec.Entrypoint, Labels: spec.Labels,
+			Image: spec.Image, User: spec.User, WorkingDir: model.SandboxWorkspace, Env: spec.Env, Entrypoint: spec.Entrypoint, Labels: spec.Labels,
 			Healthcheck: &container.HealthConfig{Test: []string{"NONE"}},
 		},
 		HostConfig: &container.HostConfig{

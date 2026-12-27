@@ -167,7 +167,7 @@ func sandboxOf(spec containers.ContainerSpec, image string, mounts []corev1.Volu
 	}
 	return corev1.Container{
 		Name: sandboxContainer, Image: image, ImagePullPolicy: corev1.PullIfNotPresent,
-		Command: command, Env: environment, VolumeMounts: mounts,
+		Command: command, WorkingDir: model.SandboxWorkspace, Env: environment, VolumeMounts: mounts,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: new(false), Capabilities: &corev1.Capabilities{Drop: dropped},
 		},
