@@ -33,6 +33,8 @@ var (
 // sideBySide is the list of the recipes part-rest-beside runs side by side.
 var sideBySide = regexp.MustCompile(`(?m)^side_by_side := "([^"]*)"$`)
 
+var embedDirective = regexp.MustCompile(`(?m)^//go:embed[ \t]+(.+)$`)
+
 // declaredRecipes are the recipes of hack/recipes.json by name.
 func declaredRecipes(t *testing.T) map[string]api.Recipe {
 	t.Helper()
@@ -223,6 +225,86 @@ func TestTheServiceShardsInputsNameWhatIsThere(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The part `lint` sees only its inputs, and golangci-lint does not miss what it does not see: a package
+// left out is not linted and a missing .golangci.yml leaves the linter's defaults, both green. So
+// every file the linter reads is held to the list here, where the whole tree is. The linter itself is
+// in the sandbox image, whose digest is part of every run's key in the record.
+func TestTheLintPartSeesEverythingTheLinterReads(t *testing.T) {
+	var inputs []string
+	for name, recipe := range declaredRecipes(t) {
+		for _, part := range recipe.Parts {
+			if !slices.Contains(part.Command, "part-lint") {
+				continue
+			}
+			require.NotEmpty(t, part.Inputs, "the inputs of %s of %s", part.Name, name)
+			inputs = part.Inputs
+		}
+	}
+	require.NotEmpty(t, inputs, "no recipe has the part lint")
+	read := []string{"go.mod", "go.sum", "justfile", ".golangci.yml"}
+	read = append(read, goSources(t, "../..")...)
+	for _, name := range read {
+		require.True(t, model.ReadsInput(inputs, name), "%s is read by the linter and is not among its inputs", name)
+	}
+}
+
+// goSources are the files of the module's packages, as ./... takes them, and the files they embed,
+// relative to root.
+func goSources(t *testing.T, root string) []string {
+	t.Helper()
+	var sources []string
+	require.NoError(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || path == root {
+			return err
+		}
+		if entry.IsDir() {
+			_, nested := os.Stat(filepath.Join(path, "go.mod"))
+			if nested == nil || entry.Name() == "testdata" || entry.Name() == "node_modules" || strings.ContainsAny(entry.Name()[:1], "._") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
+			return nil
+		}
+		sources = append(sources, path)
+		content, err := os.ReadFile(path) //nolint:gosec // a file of the repository
+		if err != nil {
+			return err
+		}
+		for _, directive := range embedDirective.FindAllSubmatch(content, -1) {
+			for _, pattern := range strings.Fields(string(directive[1])) {
+				sources = append(sources, embedded(t, filepath.Join(filepath.Dir(path), strings.TrimPrefix(pattern, "all:")))...)
+			}
+		}
+		return nil
+	}))
+	for index, path := range sources {
+		relative, err := filepath.Rel(root, path)
+		require.NoError(t, err)
+		sources[index] = filepath.ToSlash(relative)
+	}
+	return sources
+}
+
+// embedded are the files a pattern of go:embed names.
+func embedded(t *testing.T, pattern string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	require.NoError(t, err)
+	require.NotEmpty(t, matches, "go:embed %s names nothing", pattern)
+	var files []string
+	for _, match := range matches {
+		require.NoError(t, filepath.WalkDir(match, func(path string, entry fs.DirEntry, err error) error { //nolint:gosec // what a directive of the repository names
+			if err == nil && !entry.IsDir() {
+				files = append(files, path)
+			}
+			return err
+		}))
+	}
+	return files
 }
 
 // The script holds the reads of part-service-built to hack/service-inputs by a matcher of its own: on both
