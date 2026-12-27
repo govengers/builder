@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -72,6 +73,10 @@ func TestOnlyARedPartPutsItsSplitRunBehindTheOthers(t *testing.T) {
 				agent.free(0) // no slot before the verdict is written
 				agent.endAs(assign, table.verdict, 1)
 				awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
+				// the record says finished a moment before the queue hears of a red end: it has
+				// once the report is no longer on its way to its verdict
+				require.Eventually(t, func() bool { return !application.Execution.Dispatcher.VerdictPending(assign.Assignment) },
+					testapplication.AwaitDeadline, 5*time.Millisecond, "the report was never done with")
 				agent.free(1)
 			}
 			_, split, _ = agent.take(t)
