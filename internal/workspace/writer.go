@@ -10,7 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -43,12 +43,51 @@ func timeOf(id string) (time.Time, error) {
 	return time.Unix(timeBase+seconds, nanoseconds), nil
 }
 
-// session writes entries into a workspace as they come: every blob from one `cat-file --batch`
-// asked one object at a time, and every written path handed at once to one `update-index --add
-// --stdin`, which hashes it and stores nothing (hashing). It keeps no list of the tree: what it
-// holds grows with the tree's depth, never with its entries. Nothing is written through a symlink:
-// root refuses a path that leaves the workspace, and a tree never lists a path below one of its own
-// symlinks.
+// indexing is the `update-index --add --stdin` that hashes the written paths into the workspace's
+// index as they are handed to it, and stores nothing (hashing). Safe for concurrent use.
+type indexing struct {
+	mutex sync.Mutex // a path longer than a pipe writes at once stays whole
+	input *os.File   // update-index's standard input
+	done  <-chan error
+}
+
+// startIndexing starts the hashing of what a preparation or an apply writes into directory.
+func (w *Workspaces) startIndexing(ctx context.Context, directory, tree string) (*indexing, error) {
+	pipes, err := openPipes(1)
+	if err != nil {
+		return nil, err
+	}
+	return &indexing{input: pipes[0].writer, done: w.start(ctx, hashing(directory, tree, pipes[0].reader), pipes[0].reader)}, nil
+}
+
+func (i *indexing) add(path string) error {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	if _, err := io.WriteString(i.input, path+"\x00"); err != nil {
+		return fmt.Errorf("workspace: hash %s: %w", path, err)
+	}
+	return nil
+}
+
+// close ends the paths and waits until git hashed them all. After a failure (failed), whose context
+// killed git, git's answer is joined to it: git's own end is often the cause.
+func (i *indexing) close(failed error) error {
+	closing := i.input.Close()
+	ended := <-i.done
+	if failed != nil {
+		return errors.Join(failed, ended)
+	}
+	if err := errors.Join(ended, closing); err != nil {
+		return fmt.Errorf("workspace: hash the written files: %w", err)
+	}
+	return nil
+}
+
+// session writes files and symlinks of a tree into a workspace as they come: every blob from one
+// `cat-file --batch` asked one object at a time, and every written path handed at once to the
+// indexing. It keeps no list of them. Its directories are the caller's: they exist before their
+// entries are written. Nothing is written through a symlink: root refuses a path that leaves the
+// workspace, and a tree never lists a path below one of its own symlinks.
 //
 // Its pipes are the operating system's, handed to git as they are, so no goroutine copies them:
 // when git ends (its work done, killed by the session's stop or by its caller's context), its ends
@@ -59,114 +98,87 @@ type session struct {
 	requests  *os.File // cat-file's standard input, the session's end
 	answers   *os.File // cat-file's standard output, the session's end, read through blobs
 	blobs     *blobReader
-	index     *os.File // update-index's standard input, the session's end
-	// open are the directories written whose entries may still come, outermost first; each gets
-	// its time once the listing leaves it (timeDirectories).
-	open            []entry
-	timeDirectories bool
-	beforeWrite     func(entry)
-	stop            func()
-	done            []<-chan error
+	index     *indexing
+	stop      func()
+	done      <-chan error
 }
 
-// target is what a session writes: the object store it reads, the workspace and the tree (its
-// object format). With timeDirectories each directory gets its time once the listing has left it,
-// which a listing in git's order (a directory before its entries) allows.
-type target struct {
-	source, directory, tree string
-	timeDirectories         bool
-}
-
-// openSession starts the session's two git processes on the source's objects and the workspace's
-// index.
-func (w *Workspaces) openSession(ctx context.Context, root *os.Root, writing target) (*session, error) {
-	pipes, err := openPipes(3)
+// openSession starts the session's cat-file on the source's objects, for the workspace at
+// directory.
+func (w *Workspaces) openSession(ctx context.Context, root *os.Root, source, directory string, index *indexing) (*session, error) {
+	pipes, err := openPipes(2)
 	if err != nil {
 		return nil, err
 	}
-	catFileInput, catFileOutput, indexInput := pipes[0], pipes[1], pipes[2]
+	input, output := pipes[0], pipes[1]
 	running, stop := context.WithCancel(ctx)
-	opened := &session{
-		root: root, directory: writing.directory, requests: catFileInput.writer, answers: catFileOutput.reader,
-		index: indexInput.writer, timeDirectories: writing.timeDirectories, stop: stop, beforeWrite: w.beforeWrite,
-		blobs: &blobReader{reader: bufio.NewReaderSize(catFileOutput.reader, 64<<10)},
-	}
-	opened.done = append(opened.done, w.start(running, gitCall{
-		gitDirectory: writing.source, arguments: []string{"cat-file", "--batch"}, stdin: catFileInput.reader, stdout: catFileOutput.writer,
-	}, catFileInput.reader, catFileOutput.writer))
-	opened.done = append(opened.done, w.start(running, hashing(writing.directory, writing.tree, indexInput.reader), indexInput.reader))
-	return opened, nil
+	return &session{
+		root: root, directory: directory, requests: input.writer, answers: output.reader, index: index, stop: stop,
+		blobs: &blobReader{reader: bufio.NewReaderSize(output.reader, 64<<10)},
+		done: w.start(running, gitCall{
+			gitDirectory: source, arguments: []string{"cat-file", "--batch"}, stdin: input.reader, stdout: output.writer,
+		}, input.reader, output.writer),
+	}, nil
 }
 
-// write writes one entry of a listing.
+// write writes one file or symlink and hands its path to the indexing.
 func (s *session) write(listed entry) error {
-	s.beforeWrite(listed)
-	if s.timeDirectories {
-		if err := s.leaveDirectoriesBefore(listed.path); err != nil {
-			return err
-		}
-	}
-	if listed.isDirectory() {
-		if err := s.root.Mkdir(listed.path, 0o755); err != nil {
-			return fmt.Errorf("workspace: create the directory %s: %w", listed.path, err)
-		}
-		if s.timeDirectories {
-			s.open = append(s.open, listed)
-		}
-		return nil
-	}
 	if _, err := io.WriteString(s.requests, listed.id+"\n"); err != nil {
-		return fmt.Errorf("workspace: ask for %s: %w", listed.id, err)
+		return fmt.Errorf("workspace: ask for %s of %s: %w", listed.id, listed.path, err)
 	}
 	if err := s.writeBlob(listed); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(s.index, listed.path+"\x00"); err != nil {
-		return fmt.Errorf("workspace: hash %s: %w", listed.path, err)
-	}
-	return nil
+	return s.index.add(listed.path)
 }
 
-// leaveDirectoriesBefore sets the time of every open directory that path is not below: the
-// listing has left it, so every entry below it was written.
-func (s *session) leaveDirectoriesBefore(path string) error {
-	for len(s.open) > 0 {
-		innermost := s.open[len(s.open)-1]
-		if strings.HasPrefix(path, innermost.path+"/") {
-			return nil
-		}
-		if err := setTime(s.root, innermost.path, innermost.id); err != nil {
-			return err
-		}
-		s.open = s.open[:len(s.open)-1]
-	}
-	return nil
-}
-
-// close ends the session: the open directories get their times, cat-file and update-index end,
-// and every path written is hashed into the index. After a failure (failed) git is killed and its
-// answer ignored.
+// close ends the session's cat-file. After a failure (failed) git is killed and its answer joined.
 func (s *session) close(failed error) error {
-	if failed == nil && s.timeDirectories {
-		failed = s.leaveDirectoriesBefore("")
-	}
 	if failed != nil {
 		s.stop()
 	}
-	// The session's ends: cat-file and update-index read their input's end and finish.
-	closing := errors.Join(s.requests.Close(), s.index.Close())
-	var ended []error
-	for _, done := range s.done {
-		ended = append(ended, <-done)
-	}
+	closing := s.requests.Close() // cat-file reads its input's end and finishes
+	ended := <-s.done
 	closing = errors.Join(closing, s.answers.Close())
 	s.stop()
 	if failed != nil {
 		// git's own end (a failure, a panic) is often the cause of the session's failure.
-		return errors.Join(append([]error{failed}, ended...)...)
+		return errors.Join(failed, ended)
 	}
-	if err := errors.Join(append(ended, closing)...); err != nil {
+	if err := errors.Join(ended, closing); err != nil {
 		return fmt.Errorf("workspace: write the tree: %w", err)
+	}
+	return nil
+}
+
+// openHashingSession is a session with an indexing of its own, for the workspace at directory of
+// the tree. finish ends both and answers how the writing went; after a failure (failed) their git
+// processes are killed.
+func (w *Workspaces) openHashingSession(ctx context.Context, root *os.Root, source, directory, tree string) (*session, func(failed error) error, error) {
+	running, stop := context.WithCancel(ctx)
+	index, err := w.startIndexing(running, directory, tree)
+	if err != nil {
+		stop()
+		return nil, nil, err
+	}
+	opened, err := w.openSession(running, root, source, directory, index)
+	if err != nil {
+		stop()
+		return nil, nil, index.close(err)
+	}
+	return opened, func(failed error) error {
+		defer stop()
+		if failed != nil {
+			stop()
+		}
+		return index.close(opened.close(failed))
+	}, nil
+}
+
+// makeDirectory creates one directory of a tree, whose parent exists.
+func makeDirectory(root *os.Root, listed entry) error {
+	if err := root.Mkdir(listed.path, 0o755); err != nil {
+		return fmt.Errorf("workspace: create the directory %s: %w", listed.path, err)
 	}
 	return nil
 }
@@ -175,7 +187,7 @@ func (s *session) close(failed error) error {
 func (s *session) writeBlob(listed entry) error {
 	id, size, err := s.blobs.next()
 	if err != nil {
-		return err
+		return fmt.Errorf("workspace: read %s: %w", listed.path, err)
 	}
 	if id != listed.id {
 		return fmt.Errorf("workspace: cat-file answered %s for %s", id, listed.id)
