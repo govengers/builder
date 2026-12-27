@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/replica"
@@ -86,6 +87,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 		_, err = leadership.NewMetrics(modes, server.Namespace)      // main registers them with the leadership
 		require.NoError(t, err)
 		require.NoError(t, registerLeaderAddress(modes))                                        // main registers them where it has standbys
+		require.NoError(t, execute.RegisterMetrics(modes, server.Namespace))                    // the agent's own /metrics
 		require.NoError(t, replica.RegisterMetrics(modes, server.Namespace, &replica.Gauges{})) // main registers them with STANDBYS
 		// the agents' hub registers on a registry of its own in the test application, as main's does
 		families, err := application.AgentMetrics.Gather()
@@ -121,7 +123,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 19, alerts, "every rule read")
+	require.Equal(t, 20, alerts, "every rule read")
 }
 
 // registerLeaderAddress registers the metrics of the leader's address, which no request is made for.
