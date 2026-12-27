@@ -166,6 +166,7 @@ func (e *executions) Background(ctx context.Context) error {
 	var swept, bounded error
 	caching.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
 	caching.Go(func() { bounded = e.executor.BoundCachesEvery(ctx, e.boundInterval) })
+	caching.Go(func() { e.executor.RemoveUnremovableEvery(ctx, unremovableInterval) })
 	unpinned := e.unpins.Run(ctx)
 	caching.Wait()
 	return errors.Join(unpinned, swept, bounded)
@@ -194,6 +195,9 @@ func (e *executions) Prove(ctx context.Context) error {
 // command; the fetch waits for the server's hold within it, again with backoff while the server's
 // repository lacks the commit or the server cannot serve it (B134), and the preparation gets what
 // the fetch left.
+// unremovableInterval is how often a sandbox directory that could not be removed is tried again.
+const unremovableInterval = 10 * time.Minute
+
 const (
 	fetchBackoffFirst = 500 * time.Millisecond
 	fetchBackoffCap   = 10 * time.Second

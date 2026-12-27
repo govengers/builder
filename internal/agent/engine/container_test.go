@@ -122,6 +122,7 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	require.Equal(t, image, created.Image, "the image's id, never its reference")
 	require.Equal(t, []string{"NONE"}, created.Healthcheck.Test)
 	require.Equal(t, "1000:1000", created.User)
+	require.Equal(t, "/workspace", created.WorkingDir, "never the image's own, which the runtime would make in the workspace")
 	host := created.HostConfig
 	require.Equal(t, []string{"ALL"}, host.CapDrop)
 	require.Equal(t, []string{"no-new-privileges"}, host.SecurityOpt)

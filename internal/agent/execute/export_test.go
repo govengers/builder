@@ -19,6 +19,12 @@ func Shortened(options Options, start, backoff time.Duration) Options {
 	return options
 }
 
+// WithRemoval replaces the removal of a sandbox's directory.
+func WithRemoval(options Options, remove func(path string) error) Options {
+	options.removeTree = remove
+	return options
+}
+
 // WithSlowStart sets the length from which a container's start is said.
 func WithSlowStart(options Options, slow time.Duration) Options {
 	options.slowStart = slow
