@@ -83,7 +83,7 @@ func TestAMovedRunIsOfferedAgainWhateverBecomesOfTheCommitsAnswer(t *testing.T) 
 			t.Parallel()
 			commit := &moveCommit{answer: answer}
 			application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-				URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
+				URL: maintained.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
 				Execution: testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond }},
 			})
 			first, second, assign := twoAgents(t, application)
@@ -108,7 +108,7 @@ func TestAMovedRunsCutAnnouncementIsMadeAgain(t *testing.T) {
 		return nil
 	}}
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
+		URL: maintained.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
 		Execution: testapplication.ExecutionOptions{
 			OnAgents: true, RecordAttemptTimeout: time.Minute, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond },
 		},

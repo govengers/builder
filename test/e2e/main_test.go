@@ -33,10 +33,12 @@ import (
 const adminKey = "e2e-admin-key-0123456789abcdefghijklmnopq"
 
 // postgres gives every test a database of its own, copied from a template that is migrated once;
-// emptyDatabases are for the cases whose server migrates from nothing.
+// emptyDatabases are for the cases whose server migrates from nothing, maintained for the others,
+// whose server finds the facts' days there as one that restarts does (testdatabase.Maintained).
 var (
 	postgres       = testdatabase.NewServer()
 	emptyDatabases = postgres.WithTemplate(nil)
+	maintained     = testdatabase.Maintained(postgres)
 )
 
 func TestMain(m *testing.M) {
@@ -170,7 +172,7 @@ type launch struct {
 // profile; environment adds variables (KEY=value) to the suite's own.
 func start(t *testing.T, environment ...string) *builder {
 	t.Helper()
-	return startWith(t, launch{database: postgres.Database(t), data: t.TempDir(), until: "startup.lead", environment: environment})
+	return startWith(t, launch{database: maintained.Database(t), data: t.TempDir(), until: "startup.lead", environment: environment})
 }
 
 // startWith runs the server binary as launch says and answers once it wrote the event launch

@@ -474,7 +474,7 @@ func TestTheStopsBoundEndsTheConnectionsStillWaitingForAnAnswer(t *testing.T) {
 // of its pool can once another raised the epoch (B161).
 func TestAHelloToAFormerLeaderGetsNoWelcome(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{},
 		Wait: func(ctx context.Context, _ int) error { <-ctx.Done(); return ctx.Err() }, // it stays paused

@@ -21,7 +21,7 @@ import (
 // sessions ends it, and it answers the pause's 503.
 func TestAMutationThatWaitsForASilentDatabaseAnswers503(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	proxy := testapplication.NewSwallowingProxy(t)
 	resumes := make(gate)

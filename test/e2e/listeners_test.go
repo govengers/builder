@@ -19,7 +19,7 @@ import (
 // admitted like the pool's: once the leadership's row holds another epoch, none comes back.
 func TestEveryChangeFeedListensOnAnAdmittedSession(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t)
+	database := maintained.Database(t)
 	server := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead"})
 	test := connect(t, database)
 	listening := func() (feeds int) {

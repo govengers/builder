@@ -555,7 +555,7 @@ func TestACancelledRunWaitsNoMore(t *testing.T) {
 // decided by the leading period's fetches.
 func TestAWaitingRunIsDecidedAfterAPause(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	fixture := newMirroredOn(t, testapplication.ExecutionOptions{}, func(options testapplication.ExecutionOptions) *testapplication.Application {
@@ -578,7 +578,7 @@ func TestAWaitingRunIsDecidedAfterAPause(t *testing.T) {
 
 func TestAWaitingRunIsDecidedAfterARestart(t *testing.T) {
 	t.Parallel()
-	url, data, installation := postgres.Database(t), t.TempDir(), uuid.New()
+	url, data, installation := maintained.Database(t), t.TempDir(), uuid.New()
 	serve := func(options testapplication.ExecutionOptions) *testapplication.Application {
 		options.DataDirectory = data
 		return testapplication.NewLeading(t, testapplication.LeadingOptions{URL: url, Events: &testapplication.Events{}, Installation: installation, Execution: options})

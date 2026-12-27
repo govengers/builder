@@ -30,6 +30,9 @@ import (
 
 var postgres = testdatabase.NewServer()
 
+// maintained gives the databases a leading test application starts on (testdatabase.Maintained).
+var maintained = testdatabase.Maintained(postgres)
+
 func TestMain(m *testing.M) {
 	// The test binary is also the fetch's supervisor of an agent's real store (B117 (6)).
 	if len(os.Args) > 2 && os.Args[1] == "agent" && os.Args[2] == hostshare.SupervisorCommand {

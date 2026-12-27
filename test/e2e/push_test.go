@@ -22,7 +22,7 @@ import (
 // condition: the queue's write then fails once git was already told that the pushed ref landed.
 func refusedQueue(t *testing.T, refuse string) (*builder, *apiclient.Client, *pgx.Conn) {
 	t.Helper()
-	database := postgres.Database(t)
+	database := maintained.Database(t)
 	server := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead"})
 	admin := server.client(t, adminKey)
 	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
@@ -131,7 +131,7 @@ func failingCount(t *testing.T) (server *builder, admin *apiclient.Client, marke
 	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file --batch-command\"*) if [ -e '" + marker + "' ]; then [ -e '" + marker + ".once' ] && rm -f '" + marker + "'; exit 128; fi ;; esac\nexec '" + real + "' \"$@\"\n"
 	require.NoError(t, os.WriteFile(filepath.Join(directory, "git"), []byte(script), 0o700)) //nolint:gosec // G306: a script the server runs
 	server = startWith(t, launch{
-		database: postgres.Database(t), data: t.TempDir(), until: "startup.lead",
+		database: maintained.Database(t), data: t.TempDir(), until: "startup.lead",
 		environment: []string{"PATH=" + directory + string(os.PathListSeparator) + os.Getenv("PATH")},
 	})
 	admin = server.client(t, adminKey)

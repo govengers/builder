@@ -59,7 +59,7 @@ func startInstallationOn(t *testing.T, reach func(database string) (leader, stan
 	if runtime.GOOS != "linux" {
 		t.Skip("NOT TESTED HERE: the agent's sandboxes run the runner, which is Linux only")
 	}
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	started := &installation{database: database, agent: agentTap(), callers: callerTap()}
 	leader, standby := reach(database)
 	started.leader = startWith(t, launch{database: leader, data: t.TempDir(), until: "startup.lead", environment: standbys})
