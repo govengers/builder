@@ -33,7 +33,7 @@ import (
 // written: ..."; every other failure of a preparation is the pool's (B91).
 var ErrTree = errors.New("the tree cannot be written")
 
-// errPanicked ends a session whose writer panicked.
+// errPanicked ends the git processes of a writing that panicked.
 var errPanicked = errors.New("workspace: the writer panicked")
 
 // ErrMismatch is a workspace whose index, hashed from the files written, does not name the tree.
@@ -62,6 +62,7 @@ type Workspaces struct {
 	// beforeWrite is a test's seam (export_test.go): it runs before each entry is written, and
 	// before each blob an apply removes.
 	beforeWrite func(entry)
+	writers     int // how many write a preparation's files beside one another
 }
 
 // New checks the options.
@@ -69,7 +70,7 @@ func New(options *Options) (*Workspaces, error) {
 	if options == nil || !filepath.IsAbs(options.Home) || options.Bounds.MaximumFiles <= 0 || options.Bounds.MaximumBytes <= 0 {
 		return nil, errors.New("workspace: Options needs an absolute Home and positive Bounds")
 	}
-	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, bounds: options.Bounds, beforeWrite: func(entry) {}}
+	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, bounds: options.Bounds, beforeWrite: func(entry) {}, writers: writers()}
 	if created.runner == nil {
 		created.runner = process.Exec{}
 	}
@@ -179,29 +180,6 @@ func (w *Workspaces) writeBesidePacking(ctx context.Context, preparation Prepara
 		return written
 	}
 	return packing
-}
-
-// writeTree writes every entry of the tree into the workspace as the listing streams it and
-// hashes each written file into the index.
-func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) error {
-	root, err := os.OpenRoot(preparation.Directory)
-	if err != nil {
-		return fmt.Errorf("workspace: open %s: %w", preparation.Directory, err)
-	}
-	defer func() { _ = root.Close() }() // nothing is written through it afterwards
-	writing, err := w.openSession(ctx, root, target{source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true})
-	if err != nil {
-		return err
-	}
-	closed := false
-	defer func() {
-		if !closed { // a panic below: git is stopped and waited for before it goes on
-			_ = writing.close(errPanicked)
-		}
-	}()
-	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, writing.write)
-	closed = true
-	return writing.close(listed)
 }
 
 func checkPreparation(preparation Preparation) error {

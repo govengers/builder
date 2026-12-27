@@ -479,6 +479,25 @@ func (r *remover) leave(path string) error {
 	return nil
 }
 
+// touchedDirectories are the added and changed directories of an apply whose entries may still
+// come, outermost first; each gets its time once the listing has left it.
+type touchedDirectories struct {
+	root *os.Root
+	open []entry
+}
+
+// leave sets the time of every open directory that path is not below.
+func (t *touchedDirectories) leave(path string) error {
+	for len(t.open) > 0 && !strings.HasPrefix(path, t.open[len(t.open)-1].path+"/") {
+		innermost := t.open[len(t.open)-1]
+		if err := setTime(t.root, innermost.path, innermost.id); err != nil {
+			return err
+		}
+		t.open = t.open[:len(t.open)-1]
+	}
+	return nil
+}
+
 // writeNewSides writes every added and changed path as a preparation does, each file hashed into
 // the index as it is written, and gives every added or changed directory its time once the
 // listing has left it.
@@ -488,45 +507,39 @@ func (w *Workspaces) writeNewSides(ctx context.Context, application Application)
 		return fmt.Errorf("workspace: open %s: %w", application.Directory, err)
 	}
 	defer func() { _ = root.Close() }() // nothing is written through it afterwards
-	writing, err := w.openSession(ctx, root, target{source: application.Source, directory: application.Directory, tree: application.Tree})
+	writing, finish, err := w.openHashingSession(ctx, root, application.Source, application.Directory, application.Tree)
 	if err != nil {
 		return err
 	}
 	closed := false
 	defer func() {
 		if !closed { // a panic below: git is stopped and waited for before it goes on
-			_ = writing.close(errPanicked)
+			_ = finish(errPanicked)
 		}
 	}()
-	var touched []entry // added or changed directories, outermost first
-	leave := func(path string) error {
-		for len(touched) > 0 && !strings.HasPrefix(path, touched[len(touched)-1].path+"/") {
-			innermost := touched[len(touched)-1]
-			if err := setTime(root, innermost.path, innermost.id); err != nil {
-				return err
-			}
-			touched = touched[:len(touched)-1]
-		}
-		return nil
-	}
+	touched := &touchedDirectories{root: root}
 	written := w.eachChange(ctx, application, func(listed change) error {
-		if err := leave(listed.path); err != nil {
+		if err := touched.leave(listed.path); err != nil {
 			return err
 		}
 		if !listed.writes() {
 			return nil
 		}
 		if listed.isDirectory() {
-			touched = append(touched, listed.entry())
+			touched.open = append(touched.open, listed.entry())
 			if listed.oldMode == modeDirectory {
 				return nil // it stays; only its time changes
 			}
 		}
+		w.beforeWrite(listed.entry())
+		if listed.isDirectory() {
+			return makeDirectory(root, listed.entry())
+		}
 		return writing.write(listed.entry())
 	})
 	if written == nil {
-		written = leave("")
+		written = touched.leave("")
 	}
 	closed = true
-	return writing.close(written)
+	return finish(written)
 }
