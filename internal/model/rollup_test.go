@@ -1,6 +1,9 @@
 package model_test
 
 import (
+	"math"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -203,11 +206,14 @@ func TestAPartCountsItsStagesOnly(t *testing.T) {
 	require.Nil(t, states[0].OpenSince, "a red part opens no fix loop")
 }
 
-// The cost of adding up a day grows with its runs, not with their square (B118): eight times the
-// runs of a day take about eight times as long, a quadratic step would take about 64 times. Both
-// days are measured here, in turns, and each counts its fastest round, so a busy host slows both
-// alike. The test is not parallel, so that the other tests of the package do not run beside it.
-func TestADaysRollUpGrowsWithItsRunsNotTheirSquare(t *testing.T) { //nolint:paralleltest // it measures durations
+// The cost of adding up a day grows with its runs, not with their square (B118). A day of 16 000
+// runs is measured against eight days of 2000, the same work as long as the cost is linear: about
+// as long, where a quadratic step makes the one day up to eight times as long. Only a clock sees
+// comparisons that allocate nothing, so it is the process's CPU time, which a busy host does not
+// run up; the two are equally long, so what it does slow, it slows alike; and each counts its
+// fastest of the rounds taken in turns.
+func TestADaysRollUpGrowsWithItsRunsNotTheirSquare(t *testing.T) { //nolint:paralleltest // it measures the process's time
+	const small, days = 2000, 8
 	starts, ends := day(0)
 	factsOf := func(runs int) []model.RollupFact {
 		facts := make([]model.RollupFact, 0, runs)
@@ -219,18 +225,28 @@ func TestADaysRollUpGrowsWithItsRunsNotTheirSquare(t *testing.T) { //nolint:para
 		}
 		return facts
 	}
-	small, large := factsOf(2000), factsOf(16_000)
-	took := func(facts []model.RollupFact) time.Duration {
-		started := time.Now()
-		rollups, _ := model.RollUpDay(starts, ends, ends, facts, nil)
-		duration := time.Since(started)
-		require.Equal(t, len(facts), scopeOf(t, rollups, shop).Runs)
-		return duration
+	took := func(facts []model.RollupFact, times int) time.Duration {
+		runtime.GC() // what came before is not collected on this one's time
+		started := processTime(t)
+		for range times {
+			rollups, _ := model.RollUpDay(starts, ends, ends, facts, nil)
+			require.Equal(t, len(facts), scopeOf(t, rollups, shop).Runs)
+		}
+		return processTime(t) - started
 	}
-	fastestSmall, fastestLarge := took(small), took(large)
-	for range 4 {
-		fastestSmall, fastestLarge = min(fastestSmall, took(small)), min(fastestLarge, took(large))
+	apart, together := factsOf(small), factsOf(days*small)
+	fastestApart, fastestTogether := time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
+	for range 5 {
+		fastestApart, fastestTogether = min(fastestApart, took(apart, days)), min(fastestTogether, took(together, 1))
 	}
-	t.Logf("2000 runs took %v, 16 000 took %v", fastestSmall, fastestLarge)
-	require.Less(t, fastestLarge, 24*fastestSmall, "eight times the runs: far from 64 times the work")
+	t.Logf("eight days of 2000 runs took %v, one of 16 000 took %v", fastestApart, fastestTogether)
+	require.Less(t, fastestTogether, 3*fastestApart, "the same runs in one day: far from eight times the work")
+}
+
+// processTime is the CPU time the process has used.
+func processTime(t *testing.T) time.Duration {
+	t.Helper()
+	var used syscall.Rusage
+	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &used))
+	return time.Duration(used.Utime.Nano() + used.Stime.Nano())
 }
