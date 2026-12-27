@@ -86,6 +86,18 @@ groups:
           severity: warning
         annotations:
           summary: "an expected agent has been gone for {{ $value | humanizeDuration }}"
+      - alert: BuilderAgentDirectoriesUnremovable
+        # An agent keeps a sandbox's directory it cannot remove and goes on (design B86): it stays ready,
+        # so nothing else says it. The agent's event execute.unremovable names the directory.
+        expr: builder_agent_unremovable_directories > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} sandbox directories of an agent cannot be removed"
+          description: >-
+            Delete them as root on the agent's data volume; the agent tries them again every 10 minutes and
+            then counts them no more.
       - alert: BuilderNoCompleteStandby
         # With STANDBYS no standby has a complete copy of the leader's repositories and files: a
         # takeover now may lose what only the leader has (design B166). The series exists only there.

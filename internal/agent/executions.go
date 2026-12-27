@@ -68,8 +68,9 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
-		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
-		binaries:      options.Binaries, files: options.Files, link: os.Link,
+		boundInterval:       cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
+		unremovableInterval: cmp.Or(options.UnremovableInterval, unremovableInterval),
+		binaries:            options.Binaries, files: options.Files, link: os.Link,
 		architecture: options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
@@ -96,6 +97,9 @@ type ExecutionsOptions struct {
 	// BoundInterval how often it bounds their size, execute.CacheBoundInterval when 0.
 	SweepInterval time.Duration
 	BoundInterval time.Duration
+	// UnremovableInterval is how often Background tries the sandbox directories that could not be
+	// removed again (B86), every 10 minutes when 0.
+	UnremovableInterval time.Duration
 	// Architecture is the agent's own (its hello's): a unit run's build or unit that names another
 	// GOARCH is refused (B120, B130).
 	Architecture protocol.Architecture
@@ -108,17 +112,18 @@ type ExecutionsOptions struct {
 const DefaultBuildOutputsBytes = 4 << 30
 
 type executions struct {
-	executor      *execute.Executor
-	runtime       execute.Runtime
-	objects       hostshare.Objects
-	unpins        *Unpinner
-	limits        execute.Limits
-	probeImage    string
-	sweepInterval time.Duration
-	boundInterval time.Duration
-	architecture  protocol.Architecture
-	binaries      *hostshare.Binaries
-	files         hostshare.Files
+	executor            *execute.Executor
+	runtime             execute.Runtime
+	objects             hostshare.Objects
+	unpins              *Unpinner
+	limits              execute.Limits
+	probeImage          string
+	sweepInterval       time.Duration
+	boundInterval       time.Duration
+	unremovableInterval time.Duration
+	architecture        protocol.Architecture
+	binaries            *hostshare.Binaries
+	files               hostshare.Files
 	// link is os.Link, a test's seam for a filesystem that does not link.
 	link func(source, destination string) error
 	// buildOutputsBytes bounds a build's outputs (B123).
@@ -166,7 +171,7 @@ func (e *executions) Background(ctx context.Context) error {
 	var swept, bounded error
 	caching.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
 	caching.Go(func() { bounded = e.executor.BoundCachesEvery(ctx, e.boundInterval) })
-	caching.Go(func() { e.executor.RemoveUnremovableEvery(ctx, unremovableInterval) })
+	caching.Go(func() { e.executor.RemoveUnremovableEvery(ctx, e.unremovableInterval) })
 	unpinned := e.unpins.Run(ctx)
 	caching.Wait()
 	return errors.Join(unpinned, swept, bounded)
@@ -190,14 +195,14 @@ func (e *executions) Prove(ctx context.Context) error {
 	return e.executor.Prove(ctx, e.probeImage, id, e.limits)
 }
 
+// unremovableInterval is the UnremovableInterval of an agent.
+const unremovableInterval = 10 * time.Minute
+
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation
 // share preparationBudget, the 15 minutes of preparation B85's backstop allows before the
 // command; the fetch waits for the server's hold within it, again with backoff while the server's
 // repository lacks the commit or the server cannot serve it (B134), and the preparation gets what
 // the fetch left.
-// unremovableInterval is how often a sandbox directory that could not be removed is tried again.
-const unremovableInterval = 10 * time.Minute
-
 const (
 	fetchBackoffFirst = 500 * time.Millisecond
 	fetchBackoffCap   = 10 * time.Second

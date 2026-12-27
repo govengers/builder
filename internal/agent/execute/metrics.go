@@ -28,6 +28,12 @@ type metrics struct {
 	evidence    *prometheus.CounterVec
 }
 
+// RegisterMetrics registers the executor's metrics without an executor, for what reads their names.
+func RegisterMetrics(registerer prometheus.Registerer, namespace string) error {
+	_, err := newMetrics(registerer, namespace)
+	return err
+}
+
 // newMetrics registers the executor's metrics with registerer, every evidence kind at 0; nil
 // registers nothing.
 func newMetrics(registerer prometheus.Registerer, namespace string) (*metrics, error) {
