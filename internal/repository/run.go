@@ -685,18 +685,22 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 
 // ByIDAt reads one run as ByID does, and the database's clock at the read.
 func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
-	queries := sqlc.New(r.transactions.database(ctx))
-	read := time.Now()
-	row, err := queries.GetRunAt(ctx, id)
+	var run *model.Run
+	var readAt time.Time
+	err := r.transactions.atOneMoment(ctx, func(queries *sqlc.Queries) error {
+		read := time.Now()
+		row, err := queries.GetRunAt(ctx, id)
+		if err != nil {
+			return err
+		}
+		run, readAt = toRun(row.Run, row.Project, row.FilesPrunedAt), row.ReadAt
+		run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), redSince(read, row.SplitRedAt, row.ReadAt)
+		return withAssignments(ctx, queries, []*model.Run{run})
+	})
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
-	run := toRun(row.Run, row.Project, row.FilesPrunedAt)
-	run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), redSince(read, row.SplitRedAt, row.ReadAt)
-	if err := withAssignments(ctx, queries, []*model.Run{run}); err != nil {
-		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, err)
-	}
-	return run, row.ReadAt, nil
+	return run, readAt, nil
 }
 
 // openRunsPage is how many open runs one query reads.

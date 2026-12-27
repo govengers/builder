@@ -75,6 +75,13 @@ func TestARunAndItsAssignmentAreReadAtOneMoment(t *testing.T) {
 			}
 			return []model.Run{*read}, nil
 		}},
+		"by id, with the clock": {func(ctx context.Context, runs *service.RunService, _, run uuid.UUID) ([]model.Run, error) {
+			read, _, err := runs.ByIDAt(ctx, run)
+			if err != nil {
+				return nil, err
+			}
+			return []model.Run{*read}, nil
+		}},
 		"the running runs": {func(ctx context.Context, runs *service.RunService, _, _ uuid.UUID) ([]model.Run, error) {
 			return runs.InStates(ctx, model.RunStateRunning)
 		}},

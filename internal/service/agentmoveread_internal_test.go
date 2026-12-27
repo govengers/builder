@@ -105,3 +105,48 @@ func TestARunMovedOffWhileAWelcomeReadsItWaitsAnew(t *testing.T) {
 		})
 	}
 }
+
+// Without standbys a welcome that read the run before a resume takes nothing: the move committed
+// meanwhile, its answer lost, is in no mark of the dispatch, and the resume has read it.
+func TestAWelcomeAResumeOvertookTakesNothing(t *testing.T) {
+	t.Parallel()
+	for name, settingAside := range map[string]bool{"decided before the resume sets aside": true, "decided after the resume": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fixture, queued, _ := moving(t, false)
+			dispatch, held := fixture.dispatch, fixture.running[0]
+			read, decided, resumed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			if settingAside {
+				fixture.reading = func() {
+					close(read)
+					<-decided
+				}
+			}
+			dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return &queued, nil }
+			resume := func() {
+				defer close(resumed)
+				fixture.resume(t)
+			}
+			dispatch.runningOf = func(context.Context, uuid.UUID) ([]model.Run, error) {
+				fixture.record(func() { fixture.running = nil }) // the move committed
+				if settingAside {
+					go resume()
+					<-read // the resume has begun its period and read, and set nothing aside yet
+				} else {
+					resume()
+				}
+				return []model.Run{held}, nil
+			}
+			dispatch.heldUnitsOf = func(context.Context, uuid.UUID) ([]model.Assignment, error) { return nil, nil }
+
+			_, err := dispatch.Connected(context.Background(), fixture.agent.key, 2,
+				model.AgentConnection{Session: uuid.New(), Capacity: 1}, &recordingConnection{})
+			close(decided)
+			<-resumed
+			dispatch.Offer(queued, time.Now())
+
+			assert.ErrorIs(t, err, errNotConfirmed)
+			fixture.waitsAnew(t)
+		})
+	}
+}

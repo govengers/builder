@@ -58,7 +58,8 @@ var oneState = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadO
 // atOneMoment runs read so that what its statements answer is of one state of the database: a run
 // and its assignment are read by two (withAssignments), and a move between them would answer a
 // pair that never was. In a transaction ctx carries it reads there, under that transaction's
-// isolation: one that needs the two to fit holds the run's row.
+// isolation: under read committed the two may be of two moments unless it holds the run's row, so
+// what it writes on them is guarded by the state and fence it read (writeAssignment).
 func (t transactions) atOneMoment(ctx context.Context, read func(queries *sqlc.Queries) error) error {
 	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
 		return read(sqlc.New(transaction))
