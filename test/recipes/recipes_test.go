@@ -82,7 +82,8 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 			require.NotNil(t, beside, "part-rest-beside's recipes side by side")
 			require.Contains(t, body(t, string(justfile), name), "hack/side-by-side.sh {{side_by_side}}")
 			run := strings.Fields(string(beside[1]))
-			require.Subset(t, run, dependencies["lint"], "the halves of lint")
+			require.Subset(t, slices.Concat(run, dependencies["part-lint"]), dependencies["lint"], "the halves of lint")
+			require.NotContains(t, run, "lint-golangci", "it has a part of its own")
 			require.Equal(t, "\n", body(t, string(justfile), "lint"), "a command of lint itself runs in no part")
 			checks = append(checks, "lint")
 			checks = append(checks, slices.DeleteFunc(run, func(recipe string) bool { return slices.Contains(dependencies["lint"], recipe) })...)
@@ -105,7 +106,7 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 	checks = append(checks, "vulncheck")
 	require.ElementsMatch(t, dependencies["check-sandbox"], checks)
 	// a live recipe without the part `generated` still runs all of it in one part
-	require.Equal(t, []string{"generate-check", "db-check", "part-rest-beside"}, dependencies["part-rest"])
+	require.Equal(t, []string{"generate-check", "db-check", "part-lint", "part-rest-beside"}, dependencies["part-rest"])
 }
 
 // part-service-built runs the program part-build left (B168).
@@ -135,7 +136,7 @@ func TestLintFailsOnAFaultInATestFile(t *testing.T) {
 	justfile := string(read)
 	beside := sideBySide.FindStringSubmatch(justfile)
 	require.NotNil(t, beside)
-	require.Subset(t, strings.Fields(beside[1]), []string{"lint-vet", "lint-golangci"})
+	require.Contains(t, strings.Fields(beside[1]), "lint-vet")
 	require.Contains(t, justfile, "\npart-lint: lint-golangci\n")
 	require.Contains(t, justfile, "\nlint: lint-vet lint-golangci\n")
 	require.Contains(t, body(t, justfile, "lint-golangci"), "golangci-lint run --allow-serial-runners ./...\n")
