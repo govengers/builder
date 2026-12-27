@@ -1,9 +1,6 @@
 package model_test
 
 import (
-	"math"
-	"runtime"
-	"syscall"
 	"testing"
 	"time"
 
@@ -11,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testcost"
 )
 
 var (
@@ -225,28 +223,15 @@ func TestADaysRollUpGrowsWithItsRunsNotTheirSquare(t *testing.T) { //nolint:para
 		}
 		return facts
 	}
-	took := func(facts []model.RollupFact, times int) time.Duration {
-		runtime.GC() // what came before is not collected on this one's time
-		started := processTime(t)
-		for range times {
-			rollups, _ := model.RollUpDay(starts, ends, ends, facts, nil)
-			require.Equal(t, len(facts), scopeOf(t, rollups, shop).Runs)
+	rollUp := func(facts []model.RollupFact, times int) func() {
+		return func() {
+			for range times {
+				rollups, _ := model.RollUpDay(starts, ends, ends, facts, nil)
+				require.Equal(t, len(facts), scopeOf(t, rollups, shop).Runs)
+			}
 		}
-		return processTime(t) - started
 	}
-	apart, together := factsOf(small), factsOf(days*small)
-	fastestApart, fastestTogether := time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
-	for range 5 {
-		fastestApart, fastestTogether = min(fastestApart, took(apart, days)), min(fastestTogether, took(together, 1))
-	}
+	fastestApart, fastestTogether := testcost.Fastest(t, 5, rollUp(factsOf(small), days), rollUp(factsOf(days*small), 1))
 	t.Logf("eight days of 2000 runs took %v, one of 16 000 took %v", fastestApart, fastestTogether)
 	require.Less(t, fastestTogether, 3*fastestApart, "the same runs in one day: far from eight times the work")
-}
-
-// processTime is the CPU time the process has used.
-func processTime(t *testing.T) time.Duration {
-	t.Helper()
-	var used syscall.Rusage
-	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &used))
-	return time.Duration(used.Utime.Nano() + used.Stime.Nano())
 }
