@@ -157,11 +157,11 @@ func (c *choice) takesRestricted() bool {
 }
 
 // keeps says whether the run goes back to the agent that last executed its key, among those of its
-// kind: a part that others need while that agent is quiet, any other while it is not more than
-// affinitySlack busy slots above the emptiest.
+// kind: a part that others need while that agent is quiet or no other has more free slots, any
+// other while it is not more than affinitySlack busy slots above the emptiest.
 func (c *choice) keeps(among *kind) bool {
 	if c.needed {
-		return c.last.busySlots() <= quietPlaces
+		return c.last.busySlots() <= quietPlaces || c.last.freeSlots() >= among.most
 	}
 	return c.busy(c.last)-among.leastBusy <= affinitySlack
 }

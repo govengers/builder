@@ -62,6 +62,49 @@ func TestANeededPartKeepsItsAgentOnlyWhileItIsQuiet(t *testing.T) {
 	require.Same(t, placed.warm, placed.picked(run), "the most free slots, which the last one has")
 }
 
+// A part that others need does not leave its busy agent for one that is as free.
+func TestANeededPartStaysWhereNoAgentIsFreer(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(true)
+	placed.AgentDispatch.warm = newAffinityMemory(affinityKeys)
+	placed.AgentDispatch.warm.note(run.affinity, placed.other.key)
+	placed.warm.free, placed.other.free = 5, 5
+	require.Same(t, placed.other, placed.picked(run), "3 busy slots each: the last one, though its key is higher")
+
+	placed.warm.free = 6
+	require.Same(t, placed.warm, placed.picked(run), "an agent with more free slots")
+}
+
+// The slack is of busy slots: an idle agent of few slots is not left for an idle one of many.
+func TestAnIdleSmallAgentKeepsItsRun(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(false)
+	placed.AgentDispatch.warm = newAffinityMemory(affinityKeys)
+	run.projectName = "own"
+	delete(placed.agents, placed.other.key)
+	placed.warm.runs, placed.warm.free = 2, 2
+	placed.restrictedAgent(3, 8)
+	placed.AgentDispatch.warm.note(run.affinity, placed.warm.key)
+
+	require.Same(t, placed.warm, placed.picked(run))
+}
+
+// The slack within a kind is against the emptiest of that kind, not of both.
+func TestTheSlackComparesWithAgentsOfTheSameKind(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(false)
+	placed.AgentDispatch.warm = newAffinityMemory(affinityKeys)
+	run.projectName = "own"
+	delete(placed.agents, placed.other.key)
+	placed.warm.runs, placed.warm.free = 2, 2
+	last, other := placed.restrictedAgent(3, 5), placed.restrictedAgent(4, 6)
+	placed.runs(last, true)
+	placed.runs(other, true)
+	placed.AgentDispatch.warm.note(run.affinity, last.key)
+
+	require.Same(t, last, placed.picked(run), "7 busy slots as counted against 6, the idle open agent aside")
+}
+
 // A part that others need counts the agents as they are, also one that runs another such part.
 func TestANeededPartCountsNoPlacesApart(t *testing.T) {
 	t.Parallel()
