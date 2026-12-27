@@ -178,6 +178,8 @@ days ago by default and with no red run of them since, is answered from the reco
 sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind
 `full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
+`--fresh` passes over the record only: Go's caches stay in use, so `go test` in the recipe may still
+answer a package from them (`go test -count=1` runs everything).
 
 **A commit the server does not have.** For a run with `--ref` of a commit the server does not
 have, in a project with an origin, the server first fetches the origin and the run waits for it
