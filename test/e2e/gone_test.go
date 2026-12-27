@@ -73,7 +73,17 @@ func TestTakeoverKeepsACancelledRunsLogOfAGoneLeader(t *testing.T) {
 	_, ended := followed.ended(t)
 	require.Equal(t, "cancelled", ended.State)
 
+	// A cancelled run records no log length, so the next leader serves the end of its log only at the
+	// claim's deadline: logCompletion after the cancel, and takeoverLogWait after it began to lead at
+	// the earliest (TestAClaimStandsUntilItsDeadline holds both). The cancel is put back, so the case
+	// waits for the second.
+	_, err = connect(t, installed.database).Exec(t.Context(),
+		"UPDATE runs SET cancelled_at = cancelled_at - interval '50 seconds' WHERE id = $1", run)
+	require.NoError(t, err)
+	before := time.Now()
+
 	installed.requireLogsOutliveTheLeader(t, runLog(run.String()))
+	require.GreaterOrEqual(t, time.Since(before), 15*time.Second, "the next leader waits takeoverLogWait for the log's end")
 }
 
 // A units run has three kinds of log: the run's, which the leader writes, the build's and every
