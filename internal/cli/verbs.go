@@ -136,7 +136,7 @@ type logVerb struct {
 func (l logVerb) source(ctx context.Context, runID string) (string, error) {
 	var run Run
 	err := l.lookUp(ctx, runID, func(ctx context.Context) (err error) {
-		run, err = l.api.Run(ctx, runID)
+		run, err = beside(ctx, func(ctx context.Context) (Run, error) { return l.api.Run(ctx, runID) })
 		return err
 	})
 	if err != nil {
