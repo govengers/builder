@@ -41,6 +41,23 @@ func TestAPreparedWorkspaceEqualsAFullCheckoutOfRandomTrees(t *testing.T) {
 	}
 }
 
+// The agent's sandbox mounts the workspace's directory while it is prepared, so the preparation
+// writes into that directory and never puts another in its place.
+func TestAWorkspaceIsWrittenIntoTheDirectoryItWasGiven(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	commit := source.commit(map[string]string{"a.txt": "a\n"}, "")
+	directory := t.TempDir()
+	before, err := os.Stat(directory)
+	require.NoError(t, err)
+
+	require.NoError(t, newWorkspaces(t).Prepare(t.Context(), workspace.Preparation{Source: source.gitDirectory(), Directory: directory, Tree: source.git("rev-parse", commit+"^{tree}"), Commit: commit}))
+
+	after, err := os.Stat(directory)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
 func TestAPreparedWorkspaceHoldsTheBlobsBytesExactly(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, "sha1")

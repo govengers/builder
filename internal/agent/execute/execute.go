@@ -754,10 +754,10 @@ func (s *sandbox) end() { s.dieOnce.Do(func() { close(s.died) }) }
 // Names of a sandbox's resources carry its id, never reused (B90).
 func sandboxName(id uuid.UUID) string { return "builder-sandbox-" + id.String() }
 
-// prepare claims a cold sandbox in B99's order and measures each stage: the image's id looked up,
-// the sandbox's directory laid out and its runner listened for, its network created, its
-// workspace checked out, its container created and started, the sandbox registered for its
-// events.
+// prepare claims a cold sandbox and measures each stage (B99): the image's id looked up, the
+// sandbox's directory laid out and its runner listened for, then, beside each other (fill), its
+// workspace checked out and its network and container created, then the sandbox registered for
+// its events and its container started.
 func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *Stages) (*sandbox, error) {
 	began := time.Now()
 	box := e.newSandbox(assignment.Sandbox)
@@ -782,35 +782,8 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, err // layOut says at which step
 	}
 	box.laidOut = true
-	labels := e.labels(assignment)
-	box.network = sandboxName(assignment.Sandbox)
-	stage := time.Now()
-	if err := e.options.Runtime.CreateNetwork(ctx, box.network, labels); err != nil {
-		return box, failedAt(model.PreparationNetwork, err)
-	}
-	stages.Network = timed(stage)
-	stage = time.Now()
-	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, workspaceDirectory)); err != nil {
-		return box, checkoutFailed(err)
-	}
-	stages.Checkout = timed(stage)
-	copied, err := placeInputs(filepath.Join(box.directory, inputsDirectory), assignment.Inputs)
-	if copied > 0 && e.options.Emitter != nil { // a host that cannot link copies every input again
-		wideevent.Begin(e.options.Emitter, "execute.inputs").Int64("execute.inputs_copied", int64(copied)).
-			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
-	}
-	if errors.Is(err, ErrInputChanged) {
-		// "the input is not the file its hash names: <name>"
-		return box, failedAt(model.PreparationChangedInput, &SummaryError{Summary: err.Error(), Err: err})
-	}
-	if err != nil {
-		return box, failedAt(model.PreparationInputs, fmt.Errorf("place the job's inputs: %w", err))
-	}
-	if err := e.startContainer(ctx, box, assignment.ID, e.spec(assignment, box, labels), stages); err != nil {
-		if errors.Is(err, containers.ErrImageHome) {
-			return box, err // the image's fault on every host, as a missing one: no step
-		}
-		return box, failedAt(model.PreparationContainer, err)
+	if err := e.fill(ctx, box, assignment, stages); err != nil {
+		return box, err
 	}
 	box.claimed = time.Now()
 	stages.Claim = between(began, box.claimed)
@@ -862,34 +835,24 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	return nil
 }
 
-// startContainer creates the sandbox's container under its name, registers it for its events
-// before the start (a die right after it must find its sandbox) and starts it; the registration
-// is the stage `events`, the rest `container`.
-func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment uuid.UUID, spec containers.ContainerSpec, stages *Stages) error {
-	box.containerName = spec.Name
+// startContainer registers the sandbox's container for its events before the start (a die right
+// after it must find its sandbox), the stage `events`, and starts it; it answers the start's time.
+func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment uuid.UUID, stages *Stages) (time.Duration, error) {
 	stage := time.Now()
-	id, err := e.options.Runtime.CreateContainer(ctx, spec)
-	if err != nil {
-		return err
-	}
-	box.container = id
-	created := time.Since(stage)
-	stage = time.Now()
 	e.track(box)
 	stages.Events = timed(stage)
 	stage = time.Now()
-	err = e.options.Runtime.StartContainer(ctx, id)
-	started := time.Since(stage)
-	e.saySlowStart(box, assignment, started, err)
+	err := e.options.Runtime.StartContainer(ctx, box.container)
+	took := time.Since(stage)
+	e.saySlowStart(box, assignment, took, err)
 	if errors.Is(err, containers.ErrImageHome) {
-		return &SummaryError{Summary: fmt.Sprintf("the image's home is over %d GiB or %d entries, or nests over %d directories deep: "+
+		return 0, &SummaryError{Summary: fmt.Sprintf("the image's home is over %d GiB or %d entries, or nests over %d directories deep: "+
 			"more than a sandbox copies", homecopy.MaximumBytes>>30, homecopy.MaximumEntries, homecopy.MaximumDepth), Err: err}
 	}
 	if err = cmp.Or(err, ctx.Err()); err != nil { // a start that came too late is a failed preparation too
-		return err
+		return 0, err
 	}
-	stages.Container = new(created + started)
-	return nil
+	return took, nil
 }
 
 // saySlowStart says a container start that took longer than slowStart, however it ended.
