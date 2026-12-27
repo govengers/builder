@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math/rand/v2"
 	"runtime"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ func newPlacement(needed bool) (placement, waitingRun) {
 	routes := newRouting(time.Hour)
 	routes.running, routes.commands, routes.writing = map[uuid.UUID]dispatched{}, map[uuid.UUID]model.Run{}, map[uuid.UUID]dispatched{}
 	placed := placement{routing: routes, warm: routes.connect(1, 8), other: routes.connect(2, 8)}
+	placed.warm.session, placed.other.session = uuid.New(), uuid.New()
 	held := map[string]string{routedImage: "sha256:a"}
 	routes.reports(placed.warm, held)
 	routes.reports(placed.other, held)
@@ -210,6 +212,105 @@ func TestAFormerSessionsNeededPartCountsNoPlaces(t *testing.T) {
 
 	placed.warm.session = uuid.New()
 	require.Empty(t, placed.placesApart())
+}
+
+// The places apart rank the agents of one kind, restricted ones as open ones.
+func TestPlacesApartRankRestrictedAgentsAmongThemselves(t *testing.T) {
+	t.Parallel()
+	placed, run := newPlacement(false)
+	run.projectName = "own"
+	needed, plain := placed.restrictedAgent(3, 7), placed.restrictedAgent(4, 6)
+	placed.warm.free, placed.other.free = 1, 1
+	placed.runs(needed, true)
+
+	require.Same(t, plain, placed.picked(run), "6 free slots against 7 less 4")
+}
+
+// A restricted agent whose needed part costs it the ranking still counts for its kind: the open
+// slot stays for the projects no restricted agent takes (B155, B158).
+func TestPlacesApartNeverCostAnOpenSlot(t *testing.T) {
+	t.Parallel()
+	for _, freeOfTheOpen := range []int{2, 3} {
+		placed, run := newPlacement(false)
+		run.projectName = "own"
+		needed, plain := placed.restrictedAgent(3, 3), placed.restrictedAgent(4, 1)
+		placed.warm.free, placed.other.free = freeOfTheOpen, 0
+		placed.runs(needed, true)
+		placed.runs(placed.warm, true)
+
+		require.Same(t, plain, placed.picked(run), "open agent with %d free slots", freeOfTheOpen)
+	}
+}
+
+// Whatever runs where, the kind of agent that takes a run, restricted or open, is the one that
+// would take it with no places apart and no quiet: that of the last agent within the slack of the
+// emptiest, else that of the most free slots, of equal ones the restricted.
+func TestTheKindThatTakesARunDependsOnTheFreeSlotsAlone(t *testing.T) {
+	t.Parallel()
+	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: the same cases every time
+	for round := range 2000 {
+		placed, run := newPlacement(random.IntN(2) == 0)
+		placed.AgentDispatch.warm = newAffinityMemory(affinityKeys)
+		run.projectName = "own"
+		delete(placed.agents, placed.warm.key)
+		delete(placed.agents, placed.other.key)
+		var agents []*dispatchedAgent
+		for first := range 1 + random.IntN(5) {
+			agent := placed.connect(byte(first+10), 8)
+			agent.free = random.IntN(9)
+			if random.IntN(2) == 0 {
+				agent.scope = only("own")
+			}
+			placed.reports(agent, map[string]string{routedImage: "sha256:a"})
+			for range random.IntN(3) {
+				placed.runs(agent, random.IntN(2) == 0)
+			}
+			agents = append(agents, agent)
+		}
+		var last *dispatchedAgent
+		if random.IntN(3) > 0 {
+			last = agents[random.IntN(len(agents))]
+			placed.AgentDispatch.warm.note(run.affinity, last.key)
+		}
+
+		restricted, taken := kindByFreeSlots(agents, last)
+
+		picked := placed.picked(run)
+		if !taken {
+			require.Nil(t, picked, "round %d", round)
+			continue
+		}
+		require.NotNil(t, picked, "round %d", round)
+		require.Equal(t, restricted, picked.restricted(), "round %d", round)
+	}
+}
+
+// kindByFreeSlots is the kind that takes a run with no places apart and no quiet, and whether any
+// agent takes it: the reference, written apart from the routing.
+func kindByFreeSlots(agents []*dispatchedAgent, last *dispatchedAgent) (restricted, taken bool) {
+	idlest, most := 8, 0
+	for _, agent := range agents {
+		if agent.free == 0 {
+			continue
+		}
+		idlest = min(idlest, agent.busySlots())
+		if agent.free > most || agent.free == most && agent.restricted() {
+			most, restricted = agent.free, agent.restricted()
+		}
+	}
+	if last != nil && last.free > 0 && last.busySlots()-idlest <= affinitySlack {
+		restricted = last.restricted()
+	}
+	return restricted, most > 0
+}
+
+// restrictedAgent connects an agent of 8 slots that takes the project "own" alone and reports the
+// image.
+func (p placement) restrictedAgent(first byte, free int) *dispatchedAgent {
+	agent := p.connect(first, 8)
+	agent.scope, agent.free, agent.session = only("own"), free, uuid.New()
+	p.reports(agent, map[string]string{routedImage: "sha256:a"})
+	return agent
 }
 
 // Between a restricted and an open agent the free slots count as they are: the places apart only
