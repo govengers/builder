@@ -59,7 +59,6 @@ func (fixture *given) waitsAnew(t *testing.T) {
 	defer fixture.dispatch.mutex.Unlock()
 	assert.NotContains(t, fixture.dispatch.running, fixture.id)
 	assert.NotContains(t, fixture.dispatch.commands, fixture.id)
-	assert.NotContains(t, fixture.dispatch.backstops, fixture.id)
 	assert.True(t, fixture.dispatch.queue.has(fixture.id), "it waits for an agent")
 }
 
@@ -105,14 +104,4 @@ func TestARunMovedOffWhileAWelcomeReadsItWaitsAnew(t *testing.T) {
 			fixture.waitsAnew(t)
 		})
 	}
-}
-
-// A run queued off its agent has ended that agent's fences and the one the move raised, not the
-// next agent's.
-func TestAMovedRunsRowEndsItsFences(t *testing.T) {
-	t.Parallel()
-	fixture, queued, _ := moving(t, false)
-
-	assert.Equal(t, endMark(fixture.running[0].Fence()+1), endOfRun(queued))
-	assert.Equal(t, noEnd, endOfRun(model.Run{ID: fixture.id, State: model.RunStateQueued}))
 }

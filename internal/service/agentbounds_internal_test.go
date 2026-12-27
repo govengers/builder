@@ -161,7 +161,7 @@ func TestTheGracesCountFromTheAcquisitionWithStandbys(t *testing.T) {
 // takenOverRun is a record's running run on an agent, without held units.
 func takenOverRun(agent uuid.UUID) model.Run {
 	started := time.Now()
-	return model.Run{ID: uuid.New(), AgentID: &agent, State: model.RunStateRunning, StartedAt: &started, Assignment: &model.Assignment{Fence: 1}}
+	return model.Run{ID: uuid.New(), AgentID: &agent, State: model.RunStateRunning, StartedAt: &started}
 }
 
 // While the record holds work, a promise larger than this leader's grace stands, standbys kept or

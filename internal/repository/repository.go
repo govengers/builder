@@ -52,6 +52,20 @@ func (t transactions) database(ctx context.Context) postgresadapter.DBTX {
 	return t.pool
 }
 
+// oneState is a transaction whose statements all read the database as its first one found it.
+var oneState = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+
+// atOneMoment runs read so that what its statements answer is of one state of the database: a run
+// and its assignment are read by two (withAssignments), and a move between them would answer a
+// pair that never was. In a transaction ctx carries it reads there, under that transaction's
+// isolation: one that needs the two to fit holds the run's row.
+func (t transactions) atOneMoment(ctx context.Context, read func(queries *sqlc.Queries) error) error {
+	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
+		return read(sqlc.New(transaction))
+	}
+	return pgx.BeginTxFunc(ctx, t.pool, oneState, func(transaction pgx.Tx) error { return read(sqlc.New(transaction)) })
+}
+
 // errNoChange is a write that found nothing to change: its own transaction rolls back without an
 // audit row and the write succeeds (INT-003).
 var errNoChange = errors.New("nothing to change")

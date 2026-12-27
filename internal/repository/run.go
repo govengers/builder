@@ -672,7 +672,11 @@ func (r *RunRepository) PushTokenHash(ctx context.Context, id uuid.UUID) ([]byte
 
 // ByID reads a run, or model.ErrNotFound.
 func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
-	run, err := getRun(ctx, sqlc.New(r.transactions.database(ctx)), id)
+	var run *model.Run
+	err := r.transactions.atOneMoment(ctx, func(queries *sqlc.Queries) (err error) {
+		run, err = getRun(ctx, queries, id)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
@@ -743,11 +747,10 @@ func (r *RunRepository) InStatesEachPageWithin(ctx context.Context, page PageBou
 
 // inStates reads the runs in the states a page at a time, each within bound where there is one.
 func (r *RunRepository) inStates(ctx context.Context, bound PageBound, states []model.RunState) ([]model.Run, error) {
-	queries := sqlc.New(r.transactions.database(ctx))
 	var runs []model.Run
 	parameters := sqlc.ListRunsInStatesParams{States: enumValues(states), Maximum: openRunsPage}
 	for {
-		page, err := pageInStates(ctx, queries, bound, parameters)
+		page, err := r.pageInStates(ctx, bound, parameters)
 		if err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, err)
 		}
@@ -763,9 +766,17 @@ func (r *RunRepository) inStates(ctx context.Context, bound PageBound, states []
 }
 
 // pageInStates reads one page of runs in their states with their assignments.
-func pageInStates(ctx context.Context, queries *sqlc.Queries, bound PageBound, parameters sqlc.ListRunsInStatesParams) ([]*model.Run, error) {
+func (r *RunRepository) pageInStates(ctx context.Context, bound PageBound, parameters sqlc.ListRunsInStatesParams) (page []*model.Run, err error) {
 	ctx, cancel := bound.of(ctx)
 	defer cancel()
+	err = r.transactions.atOneMoment(ctx, func(queries *sqlc.Queries) (err error) {
+		page, err = readPageInStates(ctx, queries, parameters)
+		return err
+	})
+	return page, err
+}
+
+func readPageInStates(ctx context.Context, queries *sqlc.Queries, parameters sqlc.ListRunsInStatesParams) ([]*model.Run, error) {
 	read := time.Now()
 	rows, err := queries.ListRunsInStates(ctx, parameters)
 	if err != nil {
@@ -1119,7 +1130,7 @@ const figuresPage = 1000
 // Every page is read in one REPEATABLE READ snapshot, so the pages fit together and nothing is
 // cut off.
 func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince time.Time, each func(runs []model.Run) error) error {
-	err := pgx.BeginTxFunc(ctx, r.transactions.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(transaction pgx.Tx) error {
+	err := pgx.BeginTxFunc(ctx, r.transactions.pool, oneState, func(transaction pgx.Tx) error {
 		queries := sqlc.New(transaction)
 		after := uuid.Nil
 		for {
@@ -1266,17 +1277,20 @@ func (r *RunRepository) AdoptRunningAssignments(ctx context.Context) (int64, err
 // RunningOfAgent answers the running runs of an agent, oldest first, at most
 // model.RunningOfAgentMaximum (B83, B86).
 func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
-	queries := sqlc.New(r.transactions.database(ctx))
-	rows, err := queries.ListRunningOfAgent(ctx, sqlc.ListRunningOfAgentParams{AgentID: &agent, Maximum: model.RunningOfAgentMaximum})
+	var page []*model.Run
+	err := r.transactions.atOneMoment(ctx, func(queries *sqlc.Queries) error {
+		rows, err := queries.ListRunningOfAgent(ctx, sqlc.ListRunningOfAgentParams{AgentID: &agent, Maximum: model.RunningOfAgentMaximum})
+		if err != nil {
+			return err
+		}
+		page = make([]*model.Run, 0, len(rows))
+		for _, row := range rows {
+			page = append(page, toRun(row.Run, row.Project, row.FilesPrunedAt))
+		}
+		return withAssignments(ctx, queries, page)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, mapError(err))
-	}
-	page := make([]*model.Run, 0, len(rows))
-	for _, row := range rows {
-		page = append(page, toRun(row.Run, row.Project, row.FilesPrunedAt))
-	}
-	if err := withAssignments(ctx, queries, page); err != nil {
-		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, err)
 	}
 	runs := make([]model.Run, 0, len(page))
 	for _, run := range page {

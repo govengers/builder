@@ -81,7 +81,7 @@ func (d *AgentDispatch) anotherMayTake(key uuid.UUID, run model.Run) bool {
 // moveOff is the write that queues the run again, and keeps why.
 func (d *AgentDispatch) moveOff(ctx context.Context, key uuid.UUID, finished protocol.Finished) (writtenEnd, error) {
 	moved := model.Moved{Agent: key, Reason: d.withPullFailure(key, finished.Outcome.Model()).Summary}
-	run, err := d.runs.MoveOffAgent(ctx, finished.Assignment, moved, finished.Fence)
+	run, err := d.moveRunOff(ctx, finished.Assignment, moved, finished.Fence)
 	return writtenEnd{moved: run}, err
 }
 
@@ -95,7 +95,7 @@ func (d *AgentDispatch) movedOff(ctx context.Context, run model.Run, key uuid.UU
 	we.Bool("run.moved", true).String("run.moved_reason", moved.Reason)
 	d.mutex.Lock()
 	// A welcome's or a resume's read of the record from before the move still shows the run held.
-	d.markEndedMeanwhile(run.ID, endOfRun(run))
+	d.markEndedMeanwhile(run.ID, endMark(run.Fence()))
 	if held, found := d.running[run.ID]; found && held.agent == key && held.fence == fence {
 		d.drop(run.ID)
 	}

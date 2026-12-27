@@ -54,12 +54,7 @@ func TestAReconnectWhileARunMovesOffLosesNothing(t *testing.T) {
 			_, err = lock.Exec(t.Context(), "SELECT id FROM runs WHERE id = $1 FOR NO KEY UPDATE", assign.Assignment)
 			require.NoError(t, err)
 			first.Send(report)
-			require.Eventually(t, func() bool {
-				var waiting bool
-				err := application.Pool.QueryRow(t.Context(),
-					"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')").Scan(&waiting)
-				return err == nil && waiting
-			}, 30*time.Second, 10*time.Millisecond, "the move waits for the row")
+			awaitMoveWaiting(t, application)
 
 			held, err := json.Marshal(protocol.Held{
 				Assignment: report.Assignment, Fence: report.Fence, Outcome: &report.Outcome, Unprepared: report.Unprepared,

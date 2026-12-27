@@ -107,6 +107,8 @@ type AgentDispatch struct {
 	// RunService's ByID, RunningOfAgent and GiveUpOnAgent; a test's to drive).
 	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	takeRun func(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error)
+	// moveRunOff queues a run again off its agent (RunService.MoveOffAgent).
+	moveRunOff func(ctx context.Context, id uuid.UUID, moved model.Moved, fence int64) (*model.Run, error)
 	// announceQueued announces a run moved back to the queue (RunService.AnnounceQueued).
 	announceQueued func(ctx context.Context, id uuid.UUID) error
 	runningOf      func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
@@ -300,7 +302,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		releases: make(chan agentReleased, releasesQueued),
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID, takeRun: options.RunService.Assign,
-		runningOf: options.RunService.RunningOfAgent, announceQueued: options.RunService.AnnounceQueued, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
+		runningOf: options.RunService.RunningOfAgent, announceQueued: options.RunService.AnnounceQueued, moveRunOff: options.RunService.MoveOffAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		mender: options.Mender, logCopies: options.LogCopies, ledSince: time.Now(), claims: map[logClaimKey]claimState{}, reached: map[logClaimKey]int64{}, decided: map[logClaimKey]time.Time{},
 		finishOnAgent: options.RunService.FinishOnAgent,
 		finishUnit:    options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
