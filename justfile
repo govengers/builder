@@ -199,6 +199,10 @@ part-unit:
 
 part-takeover: test-takeover
 
+# golangci-lint on its own, the longest of what ran beside the end-to-end suite. part-rest-beside runs it until the
+# project's recipe on the server has the part `lint`
+part-lint: lint-golangci
+
 # The recipes of part-rest-beside that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
 # shortest first, since their output comes in this order.
 side_by_side := "alerts-test lint-vet script-test lint-golangci test-e2e"
