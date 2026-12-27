@@ -130,3 +130,6 @@ func Staged(ctx context.Context, e Executions, assign protocol.Assign) (inputs [
 func FailLinks(e Executions) {
 	e.(*executions).link = func(string, string) error { return errors.New("cross-device link") }
 }
+
+// Conclude is what Execute says on its event when it ends.
+var Conclude = conclude

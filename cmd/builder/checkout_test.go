@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
 
@@ -180,11 +182,16 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	require.NoError(t, err)
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
-	foundTree := ""
+	foundTree, event := "", (*wideevent.Event)(nil)
+	said := make(chan map[string]any, 8)
+	end := context.CancelFunc(func() {}) // what the checkout does to its own execution
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
 		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs,
 		Checkout: func(ctx context.Context, assignment execute.Assignment, _ string) error {
+			event = wideevent.FromContext(ctx)
+			end()
+			event.Err("checkout.error", errors.New(strings.Repeat("x", 1<<20)))
 			foundTree = git(t, stored(t, objects, assignment.Project), "", "rev-parse", assignment.Commit+"^{tree}")
 			return &execute.SummaryError{Summary: "the test's checkout ends here", Err: errors.New("enough")}
 		},
@@ -196,16 +203,23 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	unpinning, stop := context.WithCancel(t.Context())
 	defer stop()
 	go func() { _ = unpins.Run(unpinning) }()
-	execution := agent.ExecutionsOf(agent.ExecutionsOptions{
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{
 		Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Unpins: unpins,
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
-	}).Execute(t.Context(), protocol.Assign{
+		Emitter: wideevent.EmitterFunc(func(emitted *wideevent.Event) { said <- emitted.FieldsMap() }),
+	})
+	execution := executions.Execute(t.Context(), protocol.Assign{
 		Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
 		Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 
 	require.Equal(t, "the test's checkout ends here", execution.Outcome.Summary)
 	require.Equal(t, tree, foundTree, "the checkout found the commit's tree in the store")
+	require.NotNil(t, event, "the checkout says what it has to on the execution's event")
+	fields := <-said
+	require.Equal(t, "agent.execution", fields["name"])
+	require.Equal(t, wideevent.OutcomeFailure, fields["outcome"])
+	require.Len(t, fields["checkout"].(map[string]any)["error"], 4<<10, "a long error is cut")
 	var stages map[string]int64
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
 	require.Contains(t, stages, "fetch")
@@ -220,6 +234,27 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 		require.Fail(t, "the release had no background unpin of a run whose checkout failed")
 	}
 	require.Equal(t, "the tree's file", git(t, stored(t, objects, project), "", "cat-file", "blob", blob), "the objects stay until a prune")
+
+	// A fetch that fails says why on the event, of which the run's summary names only the kind.
+	executions.Execute(t.Context(), protocol.Assign{
+		Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
+		Command: []string{"true"}, Timeout: 60,
+	}, func(time.Time) {})
+	fields = <-said
+	require.Contains(t, fields["fetch"].(map[string]any)["error"], "hostshare: ", "the cause, not the summary")
+
+	// An execution its caller ended errors too, and is no failure.
+	ended, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	end = cancel
+	cancelled := executions.Execute(ended, protocol.Assign{
+		Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
+		Command: []string{"true"}, Timeout: 60,
+	}, func(time.Time) {})
+	require.Equal(t, string(model.VerdictErrored), cancelled.Outcome.Verdict)
+	fields = <-said
+	require.Equal(t, wideevent.OutcomeSuccess, fields["outcome"])
+	require.Equal(t, true, fields["execution"].(map[string]any)["ended_by_caller"])
 }
 
 // removalsThatWait is a runtime whose network removals wait for their context, and record the

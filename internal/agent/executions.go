@@ -66,8 +66,8 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 	limits := options.Limits
 	return &executions{
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
-		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
-		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
+		limits:  execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
+		emitter: options.Emitter, probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval:       cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
 		unremovableInterval: cmp.Or(options.UnremovableInterval, unremovableInterval),
 		binaries:            options.Binaries, files: options.Files, link: os.Link,
@@ -93,6 +93,9 @@ type ExecutionsOptions struct {
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
 	ProbeImage string
+	// Emitter takes each execution's event, agent.execution, on which everything its fetch, its
+	// checkout and its sandbox say lands; nil discards them.
+	Emitter wideevent.Emitter
 	// SweepInterval is how often Background sweeps the caches, execute.CacheSweepInterval when 0;
 	// BoundInterval how often it bounds their size, execute.CacheBoundInterval when 0.
 	SweepInterval time.Duration
@@ -118,6 +121,7 @@ type executions struct {
 	unpins              *Unpinner
 	limits              execute.Limits
 	probeImage          string
+	emitter             wideevent.Emitter
 	sweepInterval       time.Duration
 	boundInterval       time.Duration
 	unremovableInterval time.Duration
@@ -210,12 +214,56 @@ const (
 )
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
+	we := wideevent.Begin(e.emitter, "agent.execution")
+	defer func() {
+		clipFields(we)
+		we.Emit()
+	}()
+	we.UUID("assignment.id", assign.Assignment).Int64("assignment.fence", assign.Fence).UUID("project.id", assign.Project)
+	execution := e.execute(wideevent.NewContext(ctx, we), assign, started)
+	conclude(we, ctx.Err() != nil, execution)
+	return execution
+}
+
+// conclude says on the execution's event how it ended. Only an errored execution nobody asked to
+// end is a failure: a cancelled, superseded or fenced run ends errored too, and a moved image is
+// assigned again.
+func conclude(we *wideevent.Event, endedByCaller bool, execution runs.Execution) {
+	we.String("execution.verdict", execution.Outcome.Verdict)
+	switch {
+	case endedByCaller:
+		we.Bool("execution.ended_by_caller", true).Success()
+	case execution.Stale != nil:
+		we.Bool("execution.stale", true).Success()
+	case execution.Outcome.Verdict == string(model.VerdictErrored):
+		we.Failure(errors.New(execution.Outcome.Summary))
+	default:
+		we.Success()
+	}
+}
+
+// executionFieldLimit bounds each text of an execution's event: git's standard error alone may be
+// a mebibyte, and the line goes to the host's disk.
+const executionFieldLimit = 4 << 10
+
+// clipFields cuts every text of the event at executionFieldLimit.
+func clipFields(we *wideevent.Event) {
+	for _, field := range we.Fields() {
+		if text, ok := field.Value.(string); ok && len(text) > executionFieldLimit {
+			we.String(field.Key, strings.ToValidUTF8(text[:executionFieldLimit], ""))
+		}
+	}
+}
+
+// execute is Execute under the execution's event.
+func (e *executions) execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
 	unpin := func() { e.unpins.Unpin(assign.Project, pin) } // at once: only removals wait in the background
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
 	if err != nil {
+		wideevent.FromContext(ctx).Err("fetch.error", err) // the summary names only the kind of it
 		fetched := time.Since(began)
 		return runs.Execution{
 			Outcome:    protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},

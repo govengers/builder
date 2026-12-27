@@ -207,6 +207,11 @@ func (s *Session) URL() string {
 	return "http://" + s.address + "/" + s.token + "/"
 }
 
+// Token is the secret part of URL, which admits git to the session.
+func (s *Session) Token() string {
+	return s.token
+}
+
 // AnswerBytes is what the origin's answers brought so far.
 func (s *Session) AnswerBytes() int64 {
 	return s.answerBytes.Load()

@@ -21,6 +21,8 @@ type Remote struct {
 	// URL is what git fetches from, Configuration git's `-c` entries for it.
 	URL           string
 	Configuration []string
+	// Secret is what of URL no log may say, taken out of git's failure; "" when there is none.
+	Secret string
 	// Held are files handed to the fetch's process group and closed by the store.
 	Held []*os.File
 	// MissingIsFinal says a commit this source lacks will not come: the server answered for a

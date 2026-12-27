@@ -418,7 +418,7 @@ func executionsOf(
 			Files:    files,
 			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Binaries: binaries, Limits: limits,
 			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
-			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30,
+			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30, Emitter: observed.emitter,
 		}), nil
 	}
 }

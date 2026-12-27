@@ -424,3 +424,21 @@ func (s *source) treeOf(commit string) string {
 	s.t.Helper()
 	return s.git("rev-parse", commit+"^{tree}")
 }
+
+// A link's target is its file's content, and the failure's text goes to the agent's log.
+func TestAFailingLinkNamesItsPathAndNotItsTarget(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	commit := source.commit(map[string]string{"way": "->the-content-of-the-file"}, "")
+	directory := filepath.Join(t.TempDir(), "workspace")
+	workspaces := newWorkspaces(t)
+	workspace.BeforeWriting(workspaces, func(path string) {
+		require.NoError(t, os.WriteFile(filepath.Join(directory, path), nil, 0o600))
+	})
+
+	err := workspaces.Prepare(t.Context(), workspace.Preparation{Source: source.gitDirectory(), Directory: directory, Tree: source.git("rev-parse", commit+"^{tree}"), Commit: commit})
+
+	require.ErrorIs(t, err, fs.ErrExist)
+	require.ErrorContains(t, err, "workspace: create the link way: ")
+	require.NotContains(t, err.Error(), "the-content-of-the-file")
+}

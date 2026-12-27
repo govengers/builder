@@ -115,7 +115,7 @@ func (s *serverSource) Open(ctx context.Context, project uuid.UUID) (Remote, err
 		return Remote{}, fmt.Errorf("hostshare: open the relay: %w", err)
 	}
 	return Remote{
-		URL: session.URL(),
+		URL: session.URL(), Secret: session.Token(),
 		Configuration: []string{
 			"protocol.version=2", "protocol.allow=never", "protocol.http.allow=always", "http.followRedirects=false",
 			"http.lowSpeedLimit=1", "http.lowSpeedTime=90", // the relay ends a silent answer first
