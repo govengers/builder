@@ -39,7 +39,8 @@ func (c *departureCount) until(offered, departed time.Time, wait time.Duration) 
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
 // free slot, those that hold the run's image by routes, the one that last executed the run's
 // affinity key unless it is much busier than another (B155), else the one with the most free
-// slots, equal ones by key. It answers none while the agents that hold the image are busy. While no connected
+// slots, equal ones by key. A part that others need, and the agents it runs on, count differently
+// (agentplacement.go). It answers none while the agents that hold the image are busy. While no connected
 // agent holds it, the run waits imageWait for one, counted from the later of its offer and the
 // last loss of an agent that held the image or was to, of which it counts imageWaitLimit on the
 // run. until is when that wait ends; after it any free agent takes the run and ends it errored
@@ -51,7 +52,11 @@ func (c *departureCount) until(offered, departed time.Time, wait time.Duration) 
 // room, the run stays queued. The caller holds the mutex.
 func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
-	var holder, other choice
+	placing := choice{needed: run.prepares}
+	if !run.prepares {
+		placing.apart = d.placesApart()
+	}
+	holder, other := placing, placing
 	last := d.warm.last(run.affinity)
 	reported := false
 	for _, candidate := range d.agents {
@@ -196,16 +201,18 @@ func (d *AgentDispatch) anyTakes() bool {
 	return false
 }
 
-// freer answers the agent of the two with more free slots; of equal ones the restricted one, which
+// freer answers the agent of the two with more free slots, each less the places apart counts it
+// busier; of equal ones the restricted one, which
 // leaves an open agent's slot to the projects the restricted one does not take (B158), then by key,
 // so the choice is stable. best may be nil.
-func freer(best, agent *dispatchedAgent) *dispatchedAgent {
+func freer(best, agent *dispatchedAgent, apart map[uuid.UUID]int) *dispatchedAgent {
 	if best == nil {
 		return agent
 	}
+	free, bestFree := agent.freeSlots()-apart[agent.key], best.freeSlots()-apart[best.key]
 	switch {
-	case agent.freeSlots() != best.freeSlots():
-		if agent.freeSlots() < best.freeSlots() {
+	case free != bestFree:
+		if free < bestFree {
 			return best
 		}
 	case agent.restricted() != best.restricted():

@@ -215,6 +215,8 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
+	// prepares is set on a writing entry of a part that others need.
+	prepares bool
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
 	// generation is that of the log of a holder set aside by a pause: its assignment, which says
@@ -337,7 +339,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, moved: offered.Moved(), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, prepares: offered.Files.Prepares, moved: offered.Moved(), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -1096,7 +1098,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
-		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
+		d.writing[next.run] = next.writtenTo(agent.key)
 		d.inflight[agent.key]++
 		go d.write(d.leadingContext(), agent, next, d.period)
 		taken++

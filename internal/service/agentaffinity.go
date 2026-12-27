@@ -93,27 +93,44 @@ func affinityOutcome(last, chosen uuid.UUID) string {
 	return affinityMoved
 }
 
-// choice collects the agents that could take a run now; the zero value has none.
+// choice collects the agents that could take a run now; the zero value has none. needed marks a
+// part that others need, apart the places busier each agent counts for any other run
+// (agentplacement.go).
 type choice struct {
+	needed       bool
+	apart        map[uuid.UUID]int
 	freest, last *dispatchedAgent
 	leastBusy    int
 }
 
 // consider adds an agent that takes the run; last is the one that last executed its key.
 func (c *choice) consider(agent *dispatchedAgent, last uuid.UUID) {
-	if c.freest == nil || agent.busySlots() < c.leastBusy {
-		c.leastBusy = agent.busySlots()
+	if c.freest == nil || c.busy(agent) < c.leastBusy {
+		c.leastBusy = c.busy(agent)
 	}
-	c.freest = freer(c.freest, agent)
+	c.freest = freer(c.freest, agent, c.apart)
 	if agent.key == last {
 		c.last = agent
 	}
 }
 
+// busy are the agent's busy slots as this run counts them.
+func (c *choice) busy(agent *dispatchedAgent) int { return agent.busySlots() + c.apart[agent.key] }
+
+// keeps says whether the run goes back to the agent that last executed its key: a part that others
+// need while that agent is quiet, any other while it is not more than affinitySlack busy slots
+// above the emptiest.
+func (c *choice) keeps() bool {
+	if c.needed {
+		return c.last.busySlots() <= quietPlaces
+	}
+	return c.busy(c.last)-c.leastBusy <= affinitySlack
+}
+
 // agent answers the one the run goes to, nil when none takes it: the last one, when it takes it
-// and is not more than affinitySlack busy slots above the emptiest, else the one with the most free slots.
+// and the run keeps to it, else the one with the most free slots.
 func (c choice) agent() *dispatchedAgent {
-	if c.last != nil && c.last.busySlots()-c.leastBusy <= affinitySlack {
+	if c.last != nil && c.keeps() {
 		return c.last
 	}
 	return c.freest
