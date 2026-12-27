@@ -80,10 +80,13 @@ func TestTakeoverKeepsACancelledRunsLogOfAGoneLeader(t *testing.T) {
 	_, err = connect(t, installed.database).Exec(t.Context(),
 		"UPDATE runs SET cancelled_at = cancelled_at - interval '50 seconds' WHERE id = $1", run)
 	require.NoError(t, err)
-	before := time.Now()
 
 	installed.requireLogsOutliveTheLeader(t, runLog(run.String()))
-	require.GreaterOrEqual(t, time.Since(before), 15*time.Second, "the next leader waits takeoverLogWait for the log's end")
+	// From the next leader's word that it leads, not from the kill: a slow takeover must not count as
+	// the wait. A second short of takeoverLogWait, since the server writes that event beside its
+	// reconciliation, which is what starts the wait.
+	led := installed.standby.events.readAt(t, leads)
+	require.GreaterOrEqual(t, time.Since(led), 14*time.Second, "the next leader waits takeoverLogWait for the log's end")
 }
 
 // A units run has three kinds of log: the run's, which the leader writes, the build's and every
