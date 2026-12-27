@@ -1,5 +1,7 @@
 # Alert rules on builder's metrics (docs/deployment.md, "Metrics"). Every series they use has a test that
 # asserts it moves (MET-007). Thresholds are starting points; tune them to the load.
+# A rule that adds series up does so by job: two installations one Prometheus reads are two jobs, and each
+# is judged by its own figures.
 groups:
   - name: builder
     interval: 15s # two leaders can last less than a minute
@@ -7,7 +9,7 @@ groups:
       - alert: BuilderRunsErrored
         # The infrastructure, not the trees, ends runs: an image, the runtime, the host (design B63).
         # The tree's classes (commit_not_found, submodules, workspace_too_large) are the caller's.
-        expr: sum(increase(builder_sandbox_failures_total{class!~"commit_not_found|submodules|workspace_too_large"}[30m])) > 3
+        expr: sum by (job) (increase(builder_sandbox_failures_total{class!~"commit_not_found|submodules|workspace_too_large"}[30m])) > 3
         labels:
           severity: warning
         annotations:
@@ -22,7 +24,7 @@ groups:
           summary: "{{ $value }} runs waited 15 minutes for a slot"
       - alert: BuilderSlowVerdicts
         # The 90th percentile from a request to its verdict over the last hour (design B8).
-        expr: histogram_quantile(0.9, sum by (le) (rate(builder_runs_stage_duration_seconds_bucket{stage="verdict"}[1h]))) > 900
+        expr: histogram_quantile(0.9, sum by (job, le) (rate(builder_runs_stage_duration_seconds_bucket{stage="verdict"}[1h]))) > 900
         for: 30m
         labels:
           severity: info
@@ -55,7 +57,7 @@ groups:
       - alert: BuilderOriginStale
         # A project's protected branches have not been fetched since the retry ladder (1, 5, 15 and
         # 60 minutes) ran out; only the protected step's staleness bears on trust (design B112, B114).
-        expr: max by (project) (builder_origin_stale_seconds{step="protected"}) > 0
+        expr: max by (job, project) (builder_origin_stale_seconds{step="protected"}) > 0
         labels:
           severity: warning
         annotations:
@@ -63,7 +65,7 @@ groups:
       - alert: BuilderOriginFetchesFailing
         # Fetches of the origins fail: the origin, the relay, a limit or the data volume's room
         # (design B112, B116); the origin.fetch wide events name the project and the cause.
-        expr: sum(increase(builder_origin_fetches_total{step="protected",outcome=~"failed|bounded|no_room"}[1h])) > 5
+        expr: sum by (job) (increase(builder_origin_fetches_total{step="protected",outcome=~"failed|bounded|no_room"}[1h])) > 5
         labels:
           severity: warning
         annotations:
@@ -110,13 +112,12 @@ groups:
       - alert: BuilderRunsLost
         # Runs the leader ended errored without their agent's verdict: a lost agent, a restart, a revoked key
         # (design B85, B86); the reason label names which.
-        expr: sum by (reason) (increase(builder_runs_lost_total[30m])) > 0
+        expr: sum by (job, reason) (increase(builder_runs_lost_total[30m])) > 0
         labels:
           severity: warning
         annotations:
           summary: "{{ $value }} runs lost their agent ({{ $labels.reason }}) in 30 minutes"
-      # The server with standbys in a cluster (design B160 to B164). Each sum is by job: two installations,
-      # one beside the other, are two jobs.
+      # The server with standbys in a cluster (design B160 to B164).
       - alert: BuilderNoLeader
         # Nothing is dispatched: no server holds the database, or the database is gone and the holder paused.
         # absent() names the job that is expected: a second installation that must never be missing needs a
@@ -134,9 +135,10 @@ groups:
             Deleting the pod alone does not help while its disk hangs.
       - alert: BuilderTwoLeaders
         # More than one server says it leads: a former leader that has not noticed (design B161). Needs a
-        # scrape every 15 s at most.
+        # scrape every 15 s at most. The wait is longer than Prometheus carries the last value of a pod that
+        # is gone on beside its successor's.
         expr: sum by (job) (builder_leadership_state{state="leading"}) > 1
-        for: 15s
+        for: 45s
         labels:
           severity: critical
         annotations:
