@@ -342,9 +342,9 @@ type boundedRemote struct {
 	seen *boundsSeen
 }
 
-func (r boundedRemote) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
-	r.seen.note("pass", ctx)
-	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
+func (r boundedRemote) Ensure(ctx context.Context, project uuid.UUID) error {
+	r.seen.note("pass", ctx) // the first thing a pass asks of the repository
+	return r.Repositories.Ensure(ctx, project)
 }
 
 func (r boundedRemote) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {

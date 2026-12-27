@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
@@ -128,55 +129,46 @@ func TestAHangingLastLookEndsWithItsBound(t *testing.T) {
 	require.Equal(t, model.RunStateWaiting, kept.run(t, run.ID).State)
 }
 
-// basesOnce is a repository that notes the most often it was asked for one tree's base in one call.
-type basesOnce struct {
-	*git.Repositories
-	most atomic.Int64
-}
-
-func (r *basesOnce) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
-	times := map[string]int64{}
-	for _, tree := range trees {
-		times[tree]++
-		r.most.Store(max(r.most.Load(), times[tree]))
-	}
-	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
-}
-
-// The refs of many runs on one tree are one base commit to write: each time it is asked for while
-// the repository lacks it is a git process of its own, out of the pass's bound.
-func TestACatchUpAsksForTheBaseOfATreeOnce(t *testing.T) {
+// A base commit is written for the replay that leans on it, from the ref of its tree, and no
+// other: no ref holds it, so it need not be here before.
+func TestAReplayWritesTheBaseCommitItLeansOnAndNoOther(t *testing.T) {
 	t.Parallel()
-	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+	kept, first, second := twoDependent(t)
 	remote := kept.application.Execution.Remote
-	push := []string{"push", "--quiet", remote.Path(kept.project)}
-	var trees []string
-	for content := range 2 {
-		kept.caller.Write("main.go", fmt.Sprintf("package main // %d\n", content))
-		commit := kept.snapshot(t, "")
-		trees = append(trees, kept.push(t, commit).Tree)
-		for number := range 8 { // so many that the trees never come sorted by chance
-			push = append(push, fmt.Sprintf("%s:refs/accepted/01912345-1234-7000-800%d-%012x", commit, content, number))
-		}
-	}
-	kept.loseRepository(t)
-	require.NoError(t, remote.Ensure(t.Context(), kept.project))
-	kept.caller.Git(push...)
-	bases := &basesOnce{Repositories: remote}
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{Record: kept.record, Remote: bases, RunService: kept.application.Runs})
+	repository := remote.Path(kept.project)
+	kept.caller.Write("main.go", "package main // of no push that leans\n")
+	other := kept.push(t, kept.snapshot(t, ""))
+	leanedOn, err := git.BaseCommitID(first.Tree)
 	require.NoError(t, err)
+	unused, err := git.BaseCommitID(other.Tree)
+	require.NoError(t, err)
+	// The server has the first run's push and not the second's, and neither base commit.
+	for _, ref := range []string{"refs/bases/" + first.ID.String(), "refs/bases/" + other.ID.String(), "refs/accepted/" + second.ID.String()} {
+		kept.caller.Git("-C", repository, "update-ref", "-d", ref)
+	}
+	for _, base := range []string{leanedOn, unused} {
+		require.NoError(t, os.Remove(filepath.Join(repository, "objects", base[:2], base[2:])))
+	}
+	there := func(commit string) bool {
+		_, err := remote.TreeOf(t.Context(), kept.project, commit)
+		return err == nil
+	}
+	require.False(t, there(leanedOn))
+	caughtUp := kept.catchUp(t, nil)
+	// The open runs' own bases are written when they are proven: ended, nothing but a replay asks.
+	for _, run := range []uuid.UUID{first.ID, second.ID, other.ID} {
+		_, err := kept.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: run}, nil)
+		require.NoError(t, err)
+	}
 
 	require.NoError(t, caughtUp.Lead(t.Context()))
 
-	require.Equal(t, int64(1), bases.most.Load())
-	for _, tree := range trees {
-		base, err := git.BaseCommitID(tree)
-		require.NoError(t, err)
-		kept.caller.Git("-C", remote.Path(kept.project), "cat-file", "-e", base)
-	}
+	kept.holds(t, second)
+	require.True(t, there(leanedOn))
+	require.False(t, there(unused))
 }
 
-// basesStuck is a repository whose first writing of the base commits never ends.
+// basesStuck is a repository whose first writing of a base commit never ends.
 type basesStuck struct {
 	*git.Repositories
 	clock *stepClock
@@ -190,9 +182,9 @@ func (r *basesStuck) EnsureBaseCommits(ctx context.Context, project uuid.UUID, t
 	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
 }
 
-// A pass that is over before its base commits are written replays nothing and says nothing of any
-// run: the next one does both.
-func TestAPassCutAtItsBaseCommitsLosesNoRun(t *testing.T) {
+// A write of a base commit that never ends costs the bound of its step and says nothing of any run:
+// the next pass writes it.
+func TestAHangingBaseCommitLosesNoRun(t *testing.T) {
 	t.Parallel()
 	kept, first, second := twoDependent(t)
 	kept.loseRepository(t)
@@ -204,7 +196,7 @@ func TestAPassCutAtItsBaseCommitsLosesNoRun(t *testing.T) {
 
 	require.NoError(t, caughtUp.Lead(t.Context()))
 
-	require.Equal(t, 2*time.Minute, remote.clock.at(), "the first pass took its bound, the others none")
+	require.Equal(t, 30*time.Second, remote.clock.at(), "the proof that hung took its bound, the others none")
 	for _, run := range []*model.Run{first, second} {
 		require.True(t, caughtUp.Assignable(run.ID, uuid.Nil))
 		require.Equal(t, model.RunStateQueued, kept.run(t, run.ID).State)

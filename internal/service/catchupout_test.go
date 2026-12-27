@@ -270,17 +270,18 @@ func (r *headerFailsOnce) PushedPack(ctx context.Context, run uuid.UUID) (model.
 	return r.tableRecord.PushedPack(ctx, run)
 }
 
-// slowBases is a repository whose pass spends more than half its bound before the replays.
-type slowBases struct {
+// slowListing is a repository whose pass spends more than half its bound before the replays.
+type slowListing struct {
 	*git.Repositories
 	clock *stepClock
 }
 
-func (r slowBases) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
-	if len(trees) == 0 {
+func (r slowListing) RunCommits(ctx context.Context, project uuid.UUID) (map[uuid.UUID]git.RunCommit, error) {
+	refs, err := r.Repositories.RunCommits(ctx, project)
+	if len(refs) == 0 {
 		r.clock.spend(2500 * time.Millisecond)
 	}
-	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
+	return refs, err
 }
 
 // A replay that the pass's bound cut goes last too: a header that never comes starves no other
@@ -296,7 +297,7 @@ func TestAReplayCutByThePassGoesLast(t *testing.T) {
 	kept.loseRepository(t)
 	options := &service.CatchUpOptions{RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second}
 	clock := catchUpClock(t, options)
-	options.Remote = slowBases{Repositories: kept.application.Execution.Remote, clock: clock}
+	options.Remote = slowListing{Repositories: kept.application.Execution.Remote, clock: clock}
 	options.Record = &stuckHeaders{RunRepository: kept.record, stalled: []uuid.UUID{runs[0].ID}, clock: clock}
 	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)

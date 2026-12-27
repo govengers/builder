@@ -29,7 +29,7 @@ WHERE run_id = @run_id;
 -- name: ListPushedPacks :many
 -- The kept pushes, oldest first, a page at a time: a new leader replays them in this order, since
 -- a push leans only on bases of pushes committed before it (B167).
-SELECT run_id, project_id, created_at
+SELECT run_id, project_id, tip, tree, created_at
 FROM pushed_packs
 WHERE (created_at, run_id) > (@after_created_at::timestamptz, @after_run::uuid)
 ORDER BY created_at, run_id
