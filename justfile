@@ -199,13 +199,13 @@ part-unit:
 
 part-takeover: test-takeover
 
-# golangci-lint on its own: it was the longest of what ran beside the end-to-end suite, and they took processors from
-# each other
+# golangci-lint on its own. part-rest-beside runs it too until the project's recipe on the server has the part `lint`;
+# then it leaves side_by_side
 part-lint: lint-golangci
 
 # The recipes of part-rest-beside that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
 # shortest first, since their output comes in this order.
-side_by_side := "alerts-test lint-vet script-test test-e2e"
+side_by_side := "alerts-test lint-vet script-test lint-golangci test-e2e"
 
 # generate-check and db-check write the generated files again, which every compiler reads: a part of their own, on a
 # tree of its own, so that nothing beside them waits for them
@@ -219,7 +219,7 @@ part-rest-beside:
 
 # Both in one part, for a project whose recipe on the server does not have the part `generated` yet: it goes when the
 # live recipe has it
-part-rest: generate-check db-check part-lint part-rest-beside
+part-rest: generate-check db-check part-rest-beside
 
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
