@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -439,4 +440,26 @@ func (m *LogMender) OnClaim(hook func(logs []OwedLog)) {
 // package.
 func (d *Dispatcher) BoundAnnouncements(within func(context.Context, time.Duration) (context.Context, context.CancelFunc)) {
 	d.agents.(*AgentDispatch).announcingWithin = within
+}
+
+// AfterNextRunningRead calls hook once, when the dispatch has read an agent's running runs and
+// before it takes them.
+func (d *Dispatcher) AfterNextRunningRead(hook func()) {
+	agents := d.agents.(*AgentDispatch)
+	read, once := agents.runningOf, sync.Once{}
+	agents.runningOf = func(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+		running, err := read(ctx, agent)
+		once.Do(hook)
+		return running, err
+	}
+}
+
+// BeforeNextMovedAnnouncement calls hook once, before the dispatch announces a moved run.
+func (d *Dispatcher) BeforeNextMovedAnnouncement(hook func()) {
+	agents := d.agents.(*AgentDispatch)
+	announce, once := agents.announceQueued, sync.Once{}
+	agents.announceQueued = func(ctx context.Context, run uuid.UUID) error {
+		once.Do(hook)
+		return announce(ctx, run)
+	}
 }
