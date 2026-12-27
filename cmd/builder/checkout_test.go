@@ -47,8 +47,8 @@ func (objectsAtHand) Load() error { return nil }
 
 func (objectsAtHand) Repair(context.Context, uuid.UUID, string, string) error { return nil }
 
-// runtimeBeforeTheContainer is a runtime whose image and network exist: a run gets as far as its
-// workspace's checkout and no further.
+// runtimeBeforeTheContainer is a runtime whose image, network and container exist, and no more: a
+// run ends at its workspace's checkout, which the container is made beside.
 type runtimeBeforeTheContainer struct{}
 
 func (runtimeBeforeTheContainer) Digest(context.Context, string) (string, error) {
@@ -62,7 +62,7 @@ func (runtimeBeforeTheContainer) CreateNetwork(context.Context, string, map[stri
 func (runtimeBeforeTheContainer) RemoveNetwork(context.Context, string) error { return nil }
 
 func (runtimeBeforeTheContainer) CreateContainer(context.Context, containers.ContainerSpec) (string, error) {
-	panic("no container before a checkout")
+	return "container", nil
 }
 func (runtimeBeforeTheContainer) StartContainer(context.Context, string) error  { return nil }
 func (runtimeBeforeTheContainer) KillContainer(context.Context, string) error   { return nil }

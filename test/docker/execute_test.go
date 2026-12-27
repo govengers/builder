@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/containers"
@@ -36,6 +37,8 @@ type agentSide struct {
 	data     string
 	// afterReads runs after B88's reads of a container's cgroup, before the probe; nil runs nothing
 	afterReads func(containerID string)
+	// beforeCheckout runs before the checkout writes into the workspace; nil runs nothing
+	beforeCheckout func(workspace string)
 	// tree are files the checkout writes into every workspace beside tree.txt, by their path
 	tree map[string]string
 }
@@ -78,32 +81,8 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	executor, err = agentexecute.New(agentexecute.Options{
 		DataDirectory: side.data, Shutdown: context.Background(), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
 		Cgroups: readsThen{Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, side: side}, Labels: map[string]string{"builder.test": "1"},
-		Checkout: func(_ context.Context, assignment agentexecute.Assignment, workspace string) error {
-			if filepath.IsLocal(assignment.Directory) { // the tree has the job's directory, a refused one it does not
-				if err := os.MkdirAll(filepath.Join(workspace, assignment.Directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user enters it
-					return err
-				}
-			}
-			// writable by uid 1000 whatever user runs the suite: only a read-only mount refuses a write
-			for _, writable := range []string{workspace, filepath.Join(filepath.Dir(workspace), "outputs"), filepath.Join(filepath.Dir(workspace), "inputs")} {
-				if err := os.Chmod(writable, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
-					return err
-				}
-			}
-			if err := writableCaches(filepath.Join(side.data, "cache")); err != nil {
-				return err
-			}
-			for name, content := range side.tree {
-				if err := os.MkdirAll(filepath.Join(workspace, filepath.Dir(name)), 0o777); err != nil { //nolint:gosec // G301: the sandbox's user writes below it
-					return err
-				}
-				if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o644); err != nil { //nolint:gosec // G306: the sandbox's user reads it
-					return err
-				}
-			}
-			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
-		},
-		Logs: logs,
+		Checkout: side.checkout,
+		Logs:     logs,
 	})
 	require.NoError(t, err)
 	side.executor = executor
@@ -125,6 +104,37 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	side.imageID, err = side.engine.Digest(t.Context(), image)
 	require.NoError(t, err)
 	return side
+}
+
+// checkout is the agent's checkout: the job's directory, the side's tree and tree.txt, everything
+// writable by the sandbox's user.
+func (s *agentSide) checkout(_ context.Context, assignment agentexecute.Assignment, workspace string) error {
+	if s.beforeCheckout != nil {
+		s.beforeCheckout(workspace)
+	}
+	if filepath.IsLocal(assignment.Directory) { // the tree has the job's directory, a refused one it does not
+		if err := os.MkdirAll(filepath.Join(workspace, assignment.Directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user enters it
+			return err
+		}
+	}
+	// writable by uid 1000 whatever user runs the suite: only a read-only mount refuses a write
+	for _, writable := range []string{workspace, filepath.Join(filepath.Dir(workspace), "outputs"), filepath.Join(filepath.Dir(workspace), "inputs")} {
+		if err := os.Chmod(writable, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
+			return err
+		}
+	}
+	if err := writableCaches(filepath.Join(s.data, "cache")); err != nil {
+		return err
+	}
+	for name, content := range s.tree {
+		if err := os.MkdirAll(filepath.Join(workspace, filepath.Dir(name)), 0o777); err != nil { //nolint:gosec // G301: the sandbox's user writes below it
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o644); err != nil { //nolint:gosec // G306: the sandbox's user reads it
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
 }
 
 // writableCaches makes the agent's cache directories writable by the sandbox's uid 1000 whatever
@@ -334,6 +344,33 @@ func TestAnImagesHealthcheckNeverRuns(t *testing.T) {
 	result, output := side.execute(t, id, time.Minute, 256<<20, "sh", "-c", "sleep 4; ls /workspace")
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 	require.Equal(t, "tree.txt\n", output, "no health check wrote the workspace")
+}
+
+// A mount target behind a link of the image's makes the runtime write into the workspace at the
+// start, so a container starts only when its workspace is written. The checkout here gives a start
+// that did not wait the time to do so.
+func TestTheRuntimeWritesNothingIntoAWorkspaceBeingCheckedOut(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	tag := "builder-test/linked-target-" + uuid.NewString()[:8] + ":1"
+	build := exec.CommandContext(t.Context(), "docker", "build", "--quiet", "--label", "builder.test=1", "--tag", tag, "-")
+	build.Stdin = strings.NewReader("FROM " + image + "\nRUN mkdir -p /opt/builder && ln -s /workspace/linked /opt/builder/outputs\n")
+	built, err := build.CombinedOutput()
+	require.NoError(t, err, string(built))
+	t.Cleanup(func() { _ = exec.CommandContext(context.Background(), "docker", "rmi", "--force", tag).Run() })
+	id, err := side.engine.Digest(t.Context(), tag)
+	require.NoError(t, err)
+	side.beforeCheckout = func(workspace string) {
+		time.Sleep(2 * time.Second)
+		entries, err := os.ReadDir(workspace)
+		assert.NoError(t, err)
+		assert.Empty(t, entries, "the runtime wrote into the workspace before the checkout")
+	}
+
+	result, output := side.execute(t, id, time.Minute, 256<<20, "ls", "/workspace")
+
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, "linked\ntree.txt\n", output, "the start made the link's target")
 }
 
 // A runner killed after `exited` and the reads, before its echo, takes B88's slow path and the
