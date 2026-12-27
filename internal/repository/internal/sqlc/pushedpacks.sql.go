@@ -91,7 +91,7 @@ func (q *Queries) InsertPushedPackChunk(ctx context.Context, arg InsertPushedPac
 }
 
 const listPushedPacks = `-- name: ListPushedPacks :many
-SELECT run_id, project_id, created_at
+SELECT run_id, project_id, tip, tree, created_at
 FROM pushed_packs
 WHERE (created_at, run_id) > ($1::timestamptz, $2::uuid)
 ORDER BY created_at, run_id
@@ -107,6 +107,8 @@ type ListPushedPacksParams struct {
 type ListPushedPacksRow struct {
 	RunID     uuid.UUID
 	ProjectID uuid.UUID
+	Tip       string
+	Tree      string
 	CreatedAt time.Time
 }
 
@@ -121,7 +123,13 @@ func (q *Queries) ListPushedPacks(ctx context.Context, arg ListPushedPacksParams
 	items := []ListPushedPacksRow{}
 	for rows.Next() {
 		var i ListPushedPacksRow
-		if err := rows.Scan(&i.RunID, &i.ProjectID, &i.CreatedAt); err != nil {
+		if err := rows.Scan(
+			&i.RunID,
+			&i.ProjectID,
+			&i.Tip,
+			&i.Tree,
+			&i.CreatedAt,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

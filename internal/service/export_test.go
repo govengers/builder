@@ -154,6 +154,9 @@ func (s *ExecutionService) KeepPendingStages(run uuid.UUID, stages model.Stages)
 // SettleCancelled writes the pending stages as the change feed's return does.
 func (s *ExecutionService) SettleCancelled(ctx context.Context) { s.settleCancelled(ctx) }
 
+// FactAttemptTimeout bounds one attempt of the fact service's work, a day's rollup among them.
+const FactAttemptTimeout = factAttemptTimeout
+
 // CountsAtOnce is the bound of the counts of trees at once (B92).
 const CountsAtOnce = countsAtOnce
 

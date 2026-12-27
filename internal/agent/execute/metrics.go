@@ -23,8 +23,15 @@ const (
 
 // metrics are the executor's: the runs it executes and the evidence their ends were established by.
 type metrics struct {
-	executing prometheus.Gauge
-	evidence  *prometheus.CounterVec
+	executing   prometheus.Gauge
+	unremovable prometheus.Gauge
+	evidence    *prometheus.CounterVec
+}
+
+// RegisterMetrics registers the executor's metrics without an executor, for what reads their names.
+func RegisterMetrics(registerer prometheus.Registerer, namespace string) error {
+	_, err := newMetrics(registerer, namespace)
+	return err
 }
 
 // newMetrics registers the executor's metrics with registerer, every evidence kind at 0; nil
@@ -34,6 +41,10 @@ func newMetrics(registerer prometheus.Registerer, namespace string) (*metrics, e
 		executing: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "agent", Name: "runs_executing",
 			Help: "Runs the agent executes now, from the claim of their sandbox to their verdict (design B88).",
+		}),
+		unremovable: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "agent", Name: "unremovable_directories",
+			Help: "Sandbox directories that could not be removed and are still there (design B86).",
 		}),
 		evidence: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "agent", Name: "evidence_total",
@@ -48,7 +59,7 @@ func newMetrics(registerer prometheus.Registerer, namespace string) (*metrics, e
 	if registerer == nil {
 		return created, nil
 	}
-	for _, collector := range []prometheus.Collector{created.executing, created.evidence} {
+	for _, collector := range []prometheus.Collector{created.executing, created.unremovable, created.evidence} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("execute: %w", err)
 		}

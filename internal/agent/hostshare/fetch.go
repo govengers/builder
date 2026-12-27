@@ -188,7 +188,8 @@ func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, store, pin str
 	for _, commit := range commits {
 		arguments = append(arguments, "+"+commit+":refs/pins/"+pin+"/"+commit)
 	}
-	err = s.runFetch(ctx, append(remote.Held, owned), arguments)
+	// Out of git's text here, before anything cuts it: a cut could leave half of it.
+	err = without(s.runFetch(ctx, append(remote.Held, owned), arguments), remote.Secret)
 	failed := remote.Close()
 	// A commit the server lacks is git's word alone: the server ends that answer by cutting it,
 	// which the source names as unreachable.

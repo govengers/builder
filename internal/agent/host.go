@@ -176,7 +176,8 @@ func (h *Host) Checks() map[string]health.Check {
 			}
 			return started.runtime.Ping(ctx)
 		},
-		// B86, B101: no leftover held, neither of an earlier process nor of a run
+		// B86, B101: no leftover held, neither of an earlier process nor of a run. A directory that cannot
+		// be removed is none: it holds no slot, and a readiness that fails for good would stop a rollout
 		"leftovers": func(context.Context) error {
 			machine := h.machine.Load()
 			switch {

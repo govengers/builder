@@ -7,6 +7,11 @@ import (
 	"github.com/google/uuid"
 )
 
+// SandboxWorkspace is where every sandbox has the tree it judges, and the directory it is created
+// in: the runtime makes a working directory that is missing, as root, and an image's own below the
+// workspace would be left in it (B90).
+const SandboxWorkspace = "/workspace"
+
 // SandboxHome is every sandbox's home directory (B90).
 const SandboxHome = "/home/builder"
 

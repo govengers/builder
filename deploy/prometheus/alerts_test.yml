@@ -214,6 +214,32 @@ tests:
           - exp_labels: {severity: critical, job: builder}
             exp_annotations: {summary: "no server leads", description: *hung}
 
+  # a directory is kept from minute 2 to minute 40
+  - name: a sandbox directory that cannot be removed for more than 30 minutes
+    interval: 1m
+    input_series:
+      - series: 'builder_agent_unremovable_directories{job="builder-agent",instance="a"}'
+        values: "0x1 1x38 0x5"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: BuilderAgentDirectoriesUnremovable
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: BuilderAgentDirectoriesUnremovable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: builder-agent
+              instance: a
+            exp_annotations:
+              summary: "1 sandbox directories of an agent cannot be removed"
+              description: >-
+                Delete them as root on the agent's data volume; the agent tries them again every 10 minutes and
+                then counts them no more.
+      - eval_time: 42m
+        alertname: BuilderAgentDirectoriesUnremovable
+        exp_alerts: []
+
   # no standby complete from minute 2 to minute 14; the leader's own series is always 0
   - name: no standby with complete copies for more than 10 minutes
     interval: 1m

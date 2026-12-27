@@ -29,6 +29,9 @@ type projectCatchUp struct {
 	failed []error
 	absent map[uuid.UUID]bool
 	cut    bool
+	// refs are the last listing of the repository's refs: where a replay looks for the tree of the
+	// base its body leaves out.
+	refs map[uuid.UUID]git.RunCommit
 	// holding is the run whose admission is held, under the disk's place, and answered what the
 	// repository said to each question under it: each is asked once.
 	holding  uuid.UUID
@@ -161,7 +164,7 @@ func (p *projectCatchUp) passes(ctx context.Context) error {
 	}
 }
 
-// pass writes the base commit of every accepted or pinned tree, replays every outstanding push,
+// pass replays every outstanding push,
 // oldest first, whatever its run's state (an ended run's may be the base of a queued one), and
 // proves the open runs, a run before its parts, and lets out those that are here. moved says that a
 // push was taken or a run found here. It ends nothing: that is judge's. An error is that the refs cannot be read; each
@@ -175,19 +178,18 @@ func (p *projectCatchUp) pass(whole, ctx context.Context) (moved bool, err error
 	if err := p.remote.Ensure(ctx, p.project); err != nil {
 		return false, err
 	}
-	refs, err := p.writeBases(ctx)
-	if err != nil {
+	if p.refs, err = p.remote.RunCommits(ctx, p.project); err != nil {
 		return false, err
 	}
-	moved = p.replayPushes(ctx, refs)
+	moved = p.replayPushes(ctx, p.refs)
 	// The runs are proven whatever the replays used of the pass, on a time of their own: a run
 	// whose ref is here must not wait for another's push.
 	proving, cancel := p.within(whole, p.bounds.pass)
 	defer cancel()
-	if refs, err = p.remote.RunCommits(proving, p.project); err != nil {
+	if p.refs, err = p.remote.RunCommits(proving, p.project); err != nil {
 		return false, err
 	}
-	proved := p.proveRuns(proving, refs)
+	proved := p.proveRuns(proving, p.refs)
 	return moved || proved, nil
 }
 
@@ -198,7 +200,7 @@ func (p *projectCatchUp) replayPushes(ctx context.Context, refs map[uuid.UUID]gi
 		if outOfTime(ctx) {
 			break
 		}
-		if _, other := p.left.other[id]; other || p.left.here[id] {
+		if _, other := p.left.other[id]; other || p.left.here[id] || p.stillHeld(id, refs[id]) {
 			continue
 		}
 		taken, err := p.replay(ctx, id, refs[id])
@@ -212,6 +214,16 @@ func (p *projectCatchUp) replayPushes(ctx context.Context, refs map[uuid.UUID]gi
 		moved = moved || taken
 	}
 	return moved
+}
+
+// stillHeld says that the kept push of a run that is over has nothing to bring: a ref of the
+// run names what it holds, and a replay that leans on its base writes it from that same listing.
+// Such a run is never let out or judged, so nothing else is asked of it. The record keeps two hours of pushes,
+// nearly all of this kind, and a replay costs each two reads of the record and two git processes,
+// before the project opens.
+func (p *projectCatchUp) stillHeld(run uuid.UUID, listed git.RunCommit) bool {
+	kept, over := p.left.over[run]
+	return over && (listed.Accepted == kept || listed.Pinned == kept)
 }
 
 // proveRuns proves the open runs, a run before its parts but for those that ran out of time.
@@ -267,28 +279,33 @@ func slowLast(runs []uuid.UUID, slow map[uuid.UUID]bool) []uuid.UUID {
 // outOfTime says that a pass's bound is over, which is no failure of the pass itself.
 func outOfTime(ctx context.Context) bool { return ctx.Err() != nil }
 
-// writeBases writes P(T) of every accepted or pinned tree, of ended runs too: a standby gets an
-// accepted push's only with the base ref, after its run's queue, and a push may lean on it. It
-// answers the refs.
-func (p *projectCatchUp) writeBases(ctx context.Context) (map[uuid.UUID]git.RunCommit, error) {
-	refs, err := p.remote.RunCommits(ctx, p.project)
-	if err != nil {
-		return nil, err
+// writeLeanedOn writes P(T) where it is the commit a kept body leaves out (B167), of the tree of
+// an accepted or pinned ref, of an ended run too. It is written for the replay that leans on it and
+// no sooner: no ref holds it, so a collection takes it again and a copy never brings it, and a push
+// that is not a replay leans on base refs only, whose commits are here. parent is empty for a body
+// that holds everything, and one no listed tree gives is here under a base ref or not here at all.
+func (p *projectCatchUp) writeLeanedOn(ctx context.Context, parent string) error {
+	if parent == "" {
+		return nil
 	}
-	var trees []string
-	for _, held := range refs {
+	for _, held := range p.refs {
 		for _, snapshot := range []model.Snapshot{held.Accepted, held.Pinned} {
-			if snapshot.Tree != "" {
-				trees = append(trees, snapshot.Tree)
+			if snapshot.Tree == "" {
+				continue
+			}
+			base, err := git.BaseCommitID(snapshot.Tree)
+			if err != nil {
+				return err
+			}
+			if base == parent {
+				if err := p.remote.EnsureBaseCommits(ctx, p.project, []string{snapshot.Tree}); err != nil {
+					return fmt.Errorf("write the base commit %s: %w", parent, err)
+				}
+				return nil
 			}
 		}
 	}
-	slices.Sort(trees)
-	trees = slices.Compact(trees) // many runs of one tree are one commit, whose write is a git each
-	if err := p.remote.EnsureBaseCommits(ctx, p.project, trees); err != nil {
-		p.passing(ctx, fmt.Errorf("write the base commits: %w", err))
-	}
-	return refs, nil
+	return nil
 }
 
 // passing keeps a failure that proves nothing.
@@ -437,6 +454,9 @@ func (p *projectCatchUp) fromAnother(ctx context.Context, run model.Run, kept mo
 
 // replayBody hands the stored body to receive-pack. Not landed without an error is for sure.
 func (p *projectCatchUp) replayBody(ctx context.Context, run model.Run, pack model.PushedPack) (landed bool, err error) {
+	if err := p.writeLeanedOn(ctx, pack.Parent); err != nil {
+		return false, err
+	}
 	body := &packReader{ctx: ctx, record: p.record, pack: pack, digest: sha256.New()}
 	refused := p.remote.Replay(ctx, p.project, run.ID, pack.Tip, body)
 	if errors.Is(refused, git.ErrOtherCommit) {
@@ -594,8 +614,8 @@ func (p *projectCatchUp) takenOn(ctx context.Context, id uuid.UUID) bool {
 // has found a candidate and holds the disk's place and then the run's admission (hold), run being
 // the record's as read under both. Here it is once all of this holds: a kept push's
 // header was read and agrees with the record; the commit and its tree, read from the repository,
-// are what header and record say; and for a pushed run that is no part, whose closing part may
-// still be made, P(T) of the tree is written (B140, B167). It says whether it did. What fails for
+// are what header and record say; and for a pushed run that is no part and not over, whose closing
+// part may still be made, P(T) of the tree is written (B140, B167). It says whether it did. What fails for
 // a passing reason is a passing failure.
 func (p *projectCatchUp) markHere(ctx context.Context, run model.Run) bool {
 	if _, other := p.left.other[run.ID]; other {
@@ -633,7 +653,7 @@ func (p *projectCatchUp) stands(ctx context.Context, run model.Run) (bool, error
 	if wanted.Tree != "" && tree != wanted.Tree {
 		return false, p.differs(ctx, run, wanted.Commit, fmt.Errorf("commit %s is of tree %s, not %s", wanted.Commit, tree, wanted.Tree))
 	}
-	if run.Pushed && run.ParentRun == nil {
+	if run.Pushed && run.ParentRun == nil && !run.State.Ended() {
 		_, err := p.lookUp("base "+tree, func() (string, error) { return "", p.remote.EnsureBaseCommits(ctx, p.project, []string{tree}) })
 		if err != nil {
 			return false, fmt.Errorf("write the base commit: %w", err)
@@ -880,7 +900,7 @@ func (p *projectCatchUp) judge(ctx context.Context, answered bool) {
 		if p.over() || ctx.Err() != nil {
 			return
 		}
-		withParent := run.ParentRun != nil && p.left.ended[*run.ParentRun]
+		withParent := run.ParentRun != nil && p.splitOver(ctx, *run.ParentRun)
 		if p.left.ended[run.ID] || p.left.here[run.ID] && !withParent {
 			continue
 		}
@@ -890,6 +910,24 @@ func (p *projectCatchUp) judge(ctx context.Context, answered bool) {
 			p.passing(ctx, fmt.Errorf("judge run %s: %w", run.ID, err))
 		}
 	}
+}
+
+// splitOver says whether the split run of a part is over: ended in this catch-up, or before it
+// began, when it is none of the open runs, which the record then says. One that cannot be read is a
+// passing failure and not over.
+func (p *projectCatchUp) splitOver(ctx context.Context, parent uuid.UUID) bool {
+	if p.left.ended[parent] {
+		return true
+	}
+	if slices.ContainsFunc(p.left.runs, func(run model.Run) bool { return run.ID == parent }) {
+		return false
+	}
+	current, err := p.current(ctx, parent)
+	if err != nil {
+		p.passing(ctx, fmt.Errorf("the split run %s: %w", parent, err))
+		return false
+	}
+	return current.State.Ended()
 }
 
 // verdict is what judge holds against a run: lose it if the last look bears that out; overdue,
@@ -912,11 +950,27 @@ func (p *projectCatchUp) judgeOne(ctx context.Context, run model.Run, against ve
 	case run.State == model.RunStateWaiting && current.State != model.RunStateWaiting && p.takenOn(ctx, run.ID):
 		return nil
 	case against.orphan:
-		return p.lose(ctx, *current, current.Commit)
+		return p.orphan(ctx, *current)
 	case !against.lose:
 		return nil
 	}
 	return p.lastLook(ctx, run.ID, against.overdue)
+}
+
+// orphan ends a part whose split run is over: cancelled, as the split run's end cancels its open
+// parts, unless the split run's files are lost, and then the part's are too.
+func (p *projectCatchUp) orphan(ctx context.Context, part model.Run) error {
+	parent, err := p.current(ctx, *part.ParentRun)
+	if err != nil {
+		return err
+	}
+	if parent.Summary == model.SummaryFilesLost {
+		return p.lose(ctx, part, part.Commit)
+	}
+	return p.end(ctx, part.ID, func(ctx context.Context) error {
+		_, err := p.runs.Abort(ctx, part.ID, model.SummaryParentEnded(*parent))
+		return err
+	})
 }
 
 // current is the run as the record has it now.
@@ -1018,6 +1072,9 @@ func (p *projectCatchUp) lastProof(ctx context.Context, run model.Run, pack mode
 	defer cancel()
 	refs, err := p.remote.RunCommits(listing, p.project)
 	failing(err)
+	if err == nil {
+		p.refs = refs
+	}
 	if pack.Tip != "" && !p.left.here[run.ID] {
 		p.lastReplay(ctx, run, pack, refs[run.ID])
 	}
@@ -1086,7 +1143,7 @@ func (p *projectCatchUp) familyHolds(run model.Run, refs map[uuid.UUID]git.RunCo
 // too, in one write; it stays held back all the while, and its parts with it.
 func (p *projectCatchUp) lose(ctx context.Context, run model.Run, commit string) error {
 	if !run.Split() || run.State == model.RunStateWaiting {
-		return p.end(ctx, run, commit)
+		return p.end(ctx, run.ID, p.asLost(run, commit))
 	}
 	if p.over() {
 		return nil
@@ -1105,29 +1162,35 @@ func (p *projectCatchUp) lose(ctx context.Context, run model.Run, commit string)
 	return nil
 }
 
-// end ends the run as one whose files are lost: errored, or refused where it waits, by the state
-// the caller read; the write is guarded by it. It has the bound of a proof, on a context the
-// leadership's end cancels.
-func (p *projectCatchUp) end(ctx context.Context, run model.Run, commit string) error {
+// asLost is the write that ends a run as one whose files are lost: errored, or refused where it
+// waits, by the state the caller read; the write is guarded by it.
+func (p *projectCatchUp) asLost(run model.Run, commit string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		switch run.State {
+		case model.RunStateQueued, model.RunStateRunning:
+			wideevent.FromContext(ctx).UUID("catch_up.lost_run", run.ID)
+			return p.runs.LoseFiles(ctx, run.ID)
+		case model.RunStateWaiting:
+			wideevent.FromContext(ctx).UUID("catch_up.lost_run", run.ID)
+			return p.runs.LosePush(ctx, run.ID, commit)
+		case model.RunStateFinished, model.RunStateCancelled: // over already
+		}
+		return nil
+	}
+}
+
+// end writes a run's end and holds it for good, one that ended meanwhile too. It has the bound of
+// a proof, on a context the leadership's end cancels.
+func (p *projectCatchUp) end(ctx context.Context, run uuid.UUID, write func(context.Context) error) error {
 	if p.over() {
 		return nil
 	}
 	ctx, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
-	var err error
-	switch run.State {
-	case model.RunStateQueued, model.RunStateRunning:
-		wideevent.FromContext(ctx).UUID("catch_up.lost_run", run.ID)
-		err = p.runs.LoseFiles(ctx, run.ID)
-	case model.RunStateWaiting:
-		wideevent.FromContext(ctx).UUID("catch_up.lost_run", run.ID)
-		err = p.runs.LosePush(ctx, run.ID, commit)
-	case model.RunStateFinished, model.RunStateCancelled: // over already
-	}
-	if err != nil && !errors.Is(err, model.ErrConflict) {
+	if err := write(ctx); err != nil && !errors.Is(err, model.ErrConflict) {
 		return err
 	}
-	p.bury(run.ID)
+	p.bury(run)
 	return nil
 }
 

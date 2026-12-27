@@ -83,6 +83,7 @@ func TestAHalfThatFailsEndsTheOther(t *testing.T) {
 		"the index of the pack fails meanwhile":     {held: "cat-file", failed: "index-pack"},
 		"the index of the files stands still":       {held: "update-index", failed: "pack-objects"},
 		"the blobs fail while the pack is made":     {held: "pack-objects", failed: "cat-file"},
+		"one writer's blobs fail, the others' not":  {held: "pack-objects", failed: "cat-file", pass: 1},
 		"the hashing fails while the pack is made":  {held: "index-pack", failed: "update-index"},
 		// the first listing is the survey's, which comes before both halves
 		"the listing fails while the pack is made": {held: "pack-objects", failed: "ls-tree", pass: 1},
@@ -92,6 +93,7 @@ func TestAHalfThatFailsEndsTheOther(t *testing.T) {
 			runner := newHalves(half.held, half.failed)
 			runner.pass.Store(half.pass)
 			workspaces, preparation := preparing(t, runner)
+			workspace.SetWriters(workspaces, 3)
 
 			err := ends(t.Context(), t, workspaces, preparation)
 
@@ -169,6 +171,7 @@ func TestATreePastABoundPutsNothingOnTheDisk(t *testing.T) {
 type orderedHalves struct {
 	atLink chan struct{}
 	ended  chan struct{} // closed once the context of the writing's blobs ended
+	once   sync.Once     // every writer has blobs of its own
 }
 
 func (o *orderedHalves) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
@@ -177,7 +180,7 @@ func (o *orderedHalves) Run(ctx context.Context, invocation process.Invocation) 
 		<-o.atLink
 		return process.Result{}, errInjected
 	case slices.Contains(invocation.Arguments, "--batch"):
-		go func(done <-chan struct{}) { <-done; close(o.ended) }(ctx.Done())
+		go func(done <-chan struct{}) { <-done; o.once.Do(func() { close(o.ended) }) }(ctx.Done())
 	}
 	return process.Exec{}.Run(context.WithoutCancel(ctx), invocation)
 }

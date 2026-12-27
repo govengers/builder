@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -170,11 +169,14 @@ type Options struct {
 	// them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
 	startTimeout   time.Duration
 	releaseBackoff time.Duration
-	slowStart      time.Duration
-	openLog        func(run uuid.UUID) (logFile, error)
-	spaceOf        func(directory string) (datadir.Space, error)
-	diskLook       time.Duration
-	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
+	// removeTree is the removal of a sandbox's directory; a test stands in another user's files,
+	// which it cannot make.
+	removeTree func(path string) error
+	slowStart  time.Duration
+	openLog    func(run uuid.UUID) (logFile, error)
+	spaceOf    func(directory string) (datadir.Space, error)
+	diskLook   time.Duration
+	diedTaken  func() // told when the supervision takes a die event before `exited`; a test's handshake
 	// bootID and syncFilesystem are the host's (B177), the tests' seams.
 	bootID         func() (string, error)
 	syncFilesystem func(directory *os.File) error
@@ -192,7 +194,9 @@ type Executor struct {
 
 	neighbours neighbourhood
 
-	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
+	// unremovable are the sandbox directories a removal failed on, under mutex.
+	unremovable map[string]struct{}
+	cacheUses   *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
 	// discarding are the paths of the caches moved aside whose removal is under way: two tasks
 	// remove caches, and neither takes the other's for an interrupted one's.
 	discarding sync.Map
@@ -229,6 +233,9 @@ func New(options Options) (*Executor, error) {
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
 	options.slowStart = cmp.Or(options.slowStart, slowStart)
+	if options.removeTree == nil {
+		options.removeTree = removeTree
+	}
 	options.diskLook = cmp.Or(options.diskLook, diskLook)
 	if options.spaceOf == nil {
 		options.spaceOf = datadir.SpaceOf
@@ -238,7 +245,7 @@ func New(options Options) (*Executor, error) {
 		return nil, err
 	}
 	return &Executor{
-		options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{},
+		options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}, unremovable: map[string]struct{}{},
 		cacheUses: imagecache.New(), cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
 	}, nil
 }
@@ -448,9 +455,7 @@ func (e *Executor) removeLeftover(ctx context.Context, left *leftover) error {
 		}
 	}
 	if left.directory != "" {
-		if err := removeTree(left.directory); err != nil {
-			return fmt.Errorf("remove the leftover sandbox directory: %w", err)
-		}
+		e.removeSandboxDirectory(left.directory)
 	}
 	return nil
 }
@@ -725,8 +730,8 @@ type sandbox struct {
 	session       *Session
 	claimed       time.Time
 
-	releasing                                          sync.Mutex
-	containerRemoved, networkRemoved, directoryRemoved bool
+	releasing                        sync.Mutex
+	containerRemoved, networkRemoved bool
 
 	died    chan struct{} // closed at the container's end as the runtime told it
 	dieOnce sync.Once
@@ -749,10 +754,10 @@ func (s *sandbox) end() { s.dieOnce.Do(func() { close(s.died) }) }
 // Names of a sandbox's resources carry its id, never reused (B90).
 func sandboxName(id uuid.UUID) string { return "builder-sandbox-" + id.String() }
 
-// prepare claims a cold sandbox in B99's order and measures each stage: the image's id looked up,
-// the sandbox's directory laid out and its runner listened for, its network created, its
-// workspace checked out, its container created and started, the sandbox registered for its
-// events.
+// prepare claims a cold sandbox and measures each stage (B99): the image's id looked up, the
+// sandbox's directory laid out and its runner listened for, then, beside each other (fill), its
+// workspace checked out and its network and container created, then the sandbox registered for
+// its events and its container started.
 func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *Stages) (*sandbox, error) {
 	began := time.Now()
 	box := e.newSandbox(assignment.Sandbox)
@@ -777,35 +782,8 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, err // layOut says at which step
 	}
 	box.laidOut = true
-	labels := e.labels(assignment)
-	box.network = sandboxName(assignment.Sandbox)
-	stage := time.Now()
-	if err := e.options.Runtime.CreateNetwork(ctx, box.network, labels); err != nil {
-		return box, failedAt(model.PreparationNetwork, err)
-	}
-	stages.Network = timed(stage)
-	stage = time.Now()
-	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, workspaceDirectory)); err != nil {
-		return box, checkoutFailed(err)
-	}
-	stages.Checkout = timed(stage)
-	copied, err := placeInputs(filepath.Join(box.directory, inputsDirectory), assignment.Inputs)
-	if copied > 0 && e.options.Emitter != nil { // a host that cannot link copies every input again
-		wideevent.Begin(e.options.Emitter, "execute.inputs").Int64("execute.inputs_copied", int64(copied)).
-			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
-	}
-	if errors.Is(err, ErrInputChanged) {
-		// "the input is not the file its hash names: <name>"
-		return box, failedAt(model.PreparationChangedInput, &SummaryError{Summary: err.Error(), Err: err})
-	}
-	if err != nil {
-		return box, failedAt(model.PreparationInputs, fmt.Errorf("place the job's inputs: %w", err))
-	}
-	if err := e.startContainer(ctx, box, assignment.ID, e.spec(assignment, box, labels), stages); err != nil {
-		if errors.Is(err, containers.ErrImageHome) {
-			return box, err // the image's fault on every host, as a missing one: no step
-		}
-		return box, failedAt(model.PreparationContainer, err)
+	if err := e.fill(ctx, box, assignment, stages); err != nil {
+		return box, err
 	}
 	box.claimed = time.Now()
 	stages.Claim = between(began, box.claimed)
@@ -857,34 +835,24 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	return nil
 }
 
-// startContainer creates the sandbox's container under its name, registers it for its events
-// before the start (a die right after it must find its sandbox) and starts it; the registration
-// is the stage `events`, the rest `container`.
-func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment uuid.UUID, spec containers.ContainerSpec, stages *Stages) error {
-	box.containerName = spec.Name
+// startContainer registers the sandbox's container for its events before the start (a die right
+// after it must find its sandbox), the stage `events`, and starts it; it answers the start's time.
+func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment uuid.UUID, stages *Stages) (time.Duration, error) {
 	stage := time.Now()
-	id, err := e.options.Runtime.CreateContainer(ctx, spec)
-	if err != nil {
-		return err
-	}
-	box.container = id
-	created := time.Since(stage)
-	stage = time.Now()
 	e.track(box)
 	stages.Events = timed(stage)
 	stage = time.Now()
-	err = e.options.Runtime.StartContainer(ctx, id)
-	started := time.Since(stage)
-	e.saySlowStart(box, assignment, started, err)
+	err := e.options.Runtime.StartContainer(ctx, box.container)
+	took := time.Since(stage)
+	e.saySlowStart(box, assignment, took, err)
 	if errors.Is(err, containers.ErrImageHome) {
-		return &SummaryError{Summary: fmt.Sprintf("the image's home is over %d GiB or %d entries, or nests over %d directories deep: "+
+		return 0, &SummaryError{Summary: fmt.Sprintf("the image's home is over %d GiB or %d entries, or nests over %d directories deep: "+
 			"more than a sandbox copies", homecopy.MaximumBytes>>30, homecopy.MaximumEntries, homecopy.MaximumDepth), Err: err}
 	}
 	if err = cmp.Or(err, ctx.Err()); err != nil { // a start that came too late is a failed preparation too
-		return err
+		return 0, err
 	}
-	stages.Container = new(created + started)
-	return nil
+	return took, nil
 }
 
 // saySlowStart says a container start that took longer than slowStart, however it ended.
@@ -924,7 +892,7 @@ func (e *Executor) labels(assignment Assignment) map[string]string {
 // below the data directory, the limits, no capability, no new privileges, no health check.
 func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) containers.ContainerSpec {
 	mounts := []containers.Mount{
-		{Source: filepath.Join(box.directory, workspaceDirectory), Target: "/workspace"},
+		{Source: filepath.Join(box.directory, workspaceDirectory), Target: model.SandboxWorkspace},
 		{Source: filepath.Join(box.directory, "socket"), Target: "/run/builder", ReadOnly: true},
 		{Source: e.options.RunnerBinary, Target: "/opt/builder/builder", ReadOnly: true},
 		{Source: filepath.Join(box.directory, inputsDirectory), Target: "/opt/builder/inputs", ReadOnly: true}, // B123, every sandbox
@@ -1004,151 +972,11 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) error {
 		}
 		box.networkRemoved = true
 	}
-	if !box.directoryRemoved {
-		if err := removeTree(box.directory); err != nil {
-			return fmt.Errorf("remove the sandbox's directory: %w", err)
-		}
-		box.directoryRemoved = true
-	}
+	e.removeSandboxDirectory(box.directory)
 	e.mutex.Lock()
 	delete(e.held, box.id)
 	e.mutex.Unlock()
 	return nil
-}
-
-// removeTree removes a sandbox's directory whatever its job left in it (B90). The job runs as the
-// agent's uid 1000, so it can leave directories without permission (`chmod 000`, `chmod -R a-w`,
-// a Go module cache) and a tree deeper than PATH_MAX, where every call by path fails. So nothing
-// here works by a path longer than two names: the tree is flattened into its root. Each directory
-// at the top is given u+rwx, its entries moved up into the top under fresh names (a directory
-// among them given u+rwx first, as moving it needs), and it is removed once empty; files and
-// links go at once, a link never followed. Only the top and one directory are open at a time.
-// The job is gone by then: its container was removed first.
-func removeTree(path string) error {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return os.Remove(path)
-	}
-	if err := os.Chmod(path, 0o700); err != nil { //nolint:gosec // G302: the agent's own directory, about to be removed
-		return err
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-	err = flatten(root)
-	err = errors.Join(err, root.Close())
-	if err != nil {
-		return fmt.Errorf("remove %s: %w", path, err)
-	}
-	return os.Remove(path)
-}
-
-// listBatch bounds the entries a removal lists at once: a directory of millions costs no more
-// memory than this many entries.
-const listBatch = 1024
-
-// flatten empties the root: see removeTree. Each round lists at most listBatch entries of the top
-// and handles them: a file or a link removed, a directory emptied into the top and removed. Every
-// round removes at least one entry of the tree and moving adds none, so the rounds end with the
-// top empty.
-func flatten(root *os.Root) error {
-	hoist := &hoister{root: root}
-	for {
-		entries, err := readBatch(root, ".")
-		if err != nil {
-			return err
-		}
-		if len(entries) == 0 {
-			return nil
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() { // a file or a link: the link itself goes
-				err = root.Remove(entry.Name())
-			} else {
-				err = hoist.empty(entry.Name())
-			}
-			if err != nil && !errors.Is(err, os.ErrNotExist) { // a hoisted entry the batch named may be gone
-				return err
-			}
-		}
-	}
-}
-
-// hoister moves a directory's entries up into the root under fresh names.
-type hoister struct {
-	root    *os.Root
-	hoisted int
-}
-
-// empty gives the directory at the top u+rwx, moves its entries up, a batch at a time, and removes
-// it.
-func (h *hoister) empty(directory string) error {
-	if err := h.root.Chmod(directory, 0o700); err != nil {
-		return err
-	}
-	for {
-		children, err := readBatch(h.root, directory)
-		if err != nil {
-			return err
-		}
-		if len(children) == 0 {
-			return h.root.Remove(directory)
-		}
-		for _, child := range children {
-			if err := h.up(directory+"/"+child.Name(), child.IsDir()); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-// up moves one entry into the top under a fresh name; a directory is given u+rwx first, as moving
-// it rewrites its "..".
-func (h *hoister) up(inner string, isDirectory bool) error {
-	if isDirectory {
-		if err := h.root.Chmod(inner, 0o700); err != nil {
-			return err
-		}
-	}
-	name, err := h.fresh()
-	if err != nil {
-		return err
-	}
-	return h.root.Rename(inner, name)
-}
-
-// fresh is a name nothing at the top has.
-func (h *hoister) fresh() (string, error) {
-	for {
-		h.hoisted++
-		name := ".removing-" + strconv.Itoa(h.hoisted)
-		if _, err := h.root.Lstat(name); errors.Is(err, os.ErrNotExist) {
-			return name, nil
-		} else if err != nil {
-			return "", err
-		}
-	}
-}
-
-// readBatch lists at most listBatch entries of a directory of the root, never following a link;
-// the directory is opened afresh each time, so entries moved or removed meanwhile are not reread.
-func readBatch(root *os.Root, name string) ([]os.DirEntry, error) {
-	directory, err := root.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := directory.ReadDir(listBatch)
-	if errors.Is(err, io.EOF) {
-		err = nil
-	}
-	return entries, errors.Join(err, directory.Close())
 }
 
 // supervise gives the runner its job and follows it to the command's end, then reads the evidence

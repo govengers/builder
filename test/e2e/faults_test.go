@@ -136,12 +136,16 @@ func awaitReady(t *testing.T, server *builder) time.Time {
 }
 
 // awaitPause waits for the leader's event of the leadership it lost, with which its pause
-// begins, and answers when it was read.
+// begins, and answers when that began by the server's own clock, the host's: when the event is
+// read says nothing of it on a busy host.
 func awaitPause(t *testing.T, server *builder) time.Time {
 	t.Helper()
-	lost := func(event map[string]any) bool { return event["name"] == "leadership.lost" }
-	server.events.await(t, takeover, lost)
-	return server.events.readAt(t, lost)
+	event := server.events.await(t, takeover, func(event map[string]any) bool { return event["name"] == "leadership.lost" })
+	leadership, _ := event["leadership"].(map[string]any)
+	stamp, _ := leadership["lost_at"].(string)
+	began, err := time.Parse(time.RFC3339Nano, stamp)
+	require.NoError(t, err, "when the pause began: %v", event)
+	return began
 }
 
 // awaitResume waits for the event of a leader that leads again after its pause and answers when
@@ -170,8 +174,7 @@ func (i *installation) requireLetGo(t *testing.T, fault, pause time.Time) {
 	t.Helper()
 	for what, watched := range map[string]*tap{"the agent's socket": i.agent, "the follower's stream": i.callers} {
 		ended := watched.requireLost(t, what, fault, pause.Sub(fault)+letGoBy)
-		// the pause is noted when its event arrives, a moment after it began
-		require.GreaterOrEqual(t, ended.Sub(pause), letGo-noticed, "%s is kept that long", what)
+		require.GreaterOrEqual(t, ended.Sub(pause), letGo-clockStep, "%s is kept that long", what)
 	}
 }
 
@@ -230,7 +233,9 @@ const (
 	// how long a paused leader keeps its connections (B162), and by when it has let them go
 	letGo   = 20 * time.Second
 	letGoBy = 25 * time.Second
-	noticed = 200 * time.Millisecond
+	// what two looks at the host's wall clock, in two processes, may differ by beyond the time
+	// between them
+	clockStep = 50 * time.Millisecond
 	// An agent comes back once a server is ready, which is up to a second after it leads again:
 	// readiness is cached that long, so the resume's event is too early to count from. From
 	// readiness on: a dial under way may have asked just before and takes up to the front's

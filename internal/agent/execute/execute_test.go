@@ -75,8 +75,11 @@ type fakeRuntime struct {
 	failRemovals int           // the next container removals that fail
 	startErr     error         // what the container's start answers, nothing of it running
 	startTakes   time.Duration // how long the container's start takes
-	loseCreate   bool          // the container's create answers an error after it made the container
-	gone         bool          // an inspection finds no container
+	createTakes  time.Duration // how long the container's create takes
+	netTakes     time.Duration // how long the network's create takes
+	beforeStart  func(containers.ContainerSpec)
+	loseCreate   bool // the container's create answers an error after it made the container
+	gone         bool // an inspection finds no container
 	networks     []string
 	leftovers    []containers.ContainerSummary
 	leftNetworks []containers.NetworkSummary
@@ -104,6 +107,7 @@ func (r *fakeRuntime) checkout(context.Context, execute.Assignment, string) erro
 }
 
 func (r *fakeRuntime) CreateNetwork(_ context.Context, name string, _ map[string]string) error {
+	time.Sleep(r.netTakes)
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.networks = append(r.networks, name)
@@ -139,6 +143,7 @@ func (r *fakeRuntime) CgroupDriver(context.Context) (driver, version string, err
 }
 
 func (r *fakeRuntime) CreateContainer(_ context.Context, spec containers.ContainerSpec) (string, error) {
+	time.Sleep(r.createTakes)
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.specs = append(r.specs, spec)
@@ -160,6 +165,9 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 	r.starts++
 	spec, startErr, takes := r.specs[len(r.specs)-1], r.startErr, r.startTakes
 	r.mutex.Unlock()
+	if r.beforeStart != nil {
+		r.beforeStart(spec)
+	}
 	time.Sleep(takes)
 	if startErr != nil {
 		return startErr
@@ -837,8 +845,7 @@ func TestACheckoutErrorMayNameItsSummary(t *testing.T) {
 
 	generic, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) { runtime.checkErr = errors.New("the disk is full") })
 	require.Equal(t, "the sandbox could not be prepared: check out the workspace: the disk is full", generic.Outcome.Summary)
-	require.Empty(t, runtime.specs, "the container comes after the checkout")
-	require.Len(t, runtime.networks, 1, "the network before it")
+	require.Len(t, runtime.removed, len(runtime.specs), "a container made beside the failed checkout is removed")
 }
 
 // Output past the log's bound is cut as B71 says: the file holds the head, the cut line and the

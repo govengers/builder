@@ -110,6 +110,8 @@ const keptPushesPage = 500
 // KeptPush names one push the record holds.
 type KeptPush struct {
 	Run, Project uuid.UUID
+	// Holds is the commit and tree its header names.
+	Holds model.Snapshot
 }
 
 // KeptPushes are the pushes the record holds, oldest first (B167), each page of the read within a
@@ -126,7 +128,7 @@ func (r *RunRepository) KeptPushes(ctx context.Context, page PageBound) ([]KeptP
 			return nil, fmt.Errorf("list the pushed packs: %w", mapError(err))
 		}
 		for _, row := range rows {
-			kept = append(kept, KeptPush{Run: row.RunID, Project: row.ProjectID})
+			kept = append(kept, KeptPush{Run: row.RunID, Project: row.ProjectID, Holds: model.Snapshot{Commit: row.Tip, Tree: row.Tree}})
 			after.AfterCreatedAt, after.AfterRun = row.CreatedAt, row.RunID
 		}
 		if len(rows) < keptPushesPage {

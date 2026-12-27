@@ -235,7 +235,7 @@ func TestAGiveUpWhoseUnitLeftMemoryMeanwhileIsTakenByWhatItWrote(t *testing.T) {
 		ended, err := unit.GivenUpOn(end)
 		require.NoError(t, err)
 		fixture.gone = true
-		require.True(t, dispatch.unitRefused(ctx, verdictKey{run: id, agent: agent.key}, &pendingVerdict{key: agent.key}, protocol.Finished{Assignment: id, Fence: unit.Fence}))
+		require.True(t, dispatch.unitRefused(ctx, verdictKey{run: id, agent: agent.key}, &pendingVerdict{key: agent.key}, protocol.Finished{Assignment: id, Fence: unit.Fence}, 0))
 		require.NotContains(t, dispatch.units, unit.ID)
 		return &ended, nil
 	}

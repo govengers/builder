@@ -311,6 +311,10 @@ func (runtimePrepares) CreateNetwork(context.Context, string, map[string]string)
 
 func (runtimePrepares) RemoveNetwork(context.Context, string) error { return nil }
 
+// RemoveContainer: the container is asked for beside the checkout and fails, and the release
+// removes it by its name.
+func (runtimePrepares) RemoveContainer(context.Context, string) error { return nil }
+
 // objectsAtHand have every commit.
 type objectsAtHand struct{ objectsFailing }
 

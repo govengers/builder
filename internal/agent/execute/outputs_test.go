@@ -476,7 +476,7 @@ func TestASandboxHasItsInputsAndOutputs(t *testing.T) {
 	require.FileExists(t, binary, "the agent's file stays")
 }
 
-// An input whose name is not a clean relative path is refused before the container is created.
+// An input whose name is not a clean relative path is refused before the job is sent.
 func TestAnInputMustHaveACleanName(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"", "..", "../x", "../workspace/planted", "a/../b", "a//b", "a/", "/a", "a/line\nbreak", ".", "line\nbreak"} {
@@ -496,8 +496,9 @@ func TestAnInputMustHaveACleanName(t *testing.T) {
 		})
 		require.Equal(t, model.VerdictErrored, result.Outcome.Verdict, "%q", name)
 		require.Contains(t, result.Outcome.Summary, "place the job's inputs", "%q", name)
-		require.Empty(t, runtime.specs, "%q: no container", name)
 		require.NoError(t, result.Release(t.Context()))
+		require.Zero(t, result.Outcome.ExitCode, "%q: no command ran", name)
+		require.Len(t, runtime.removed, len(runtime.specs), "%q: no container stays", name)
 	}
 }
 
