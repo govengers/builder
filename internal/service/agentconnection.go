@@ -547,13 +547,16 @@ const (
 )
 
 // endOfRun is what a run's row shows ended: all of an ended run, the fences below a held
-// assignment's, and nothing of one that no agent was given yet.
+// assignment's, every fence up to the one of a run queued off its agent (model.Run.MoveOff), and
+// nothing of one that no agent was given yet.
 func endOfRun(run model.Run) endMark {
 	switch {
 	case run.State.Ended():
 		return endedForGood
 	case run.State == model.RunStateRunning && run.Assignment != nil:
 		return endMark(run.Fence() - 1)
+	case run.State == model.RunStateQueued:
+		return endMark(run.Fence()) // 0, which is noEnd, without an assignment
 	}
 	return noEnd
 }

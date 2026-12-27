@@ -180,9 +180,9 @@ func (d *AgentDispatch) disarmBackstop(run uuid.UUID) {
 func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	disconnected := map[uuid.UUID]bool{}
 	for _, run := range running {
-		// A units run's deadlines are its build's and units'; a run registered at a later fence than
-		// read has its backstop.
-		if run.AgentID == nil || run.IsUnits() || d.running[run.ID].fence > run.Fence() {
+		// A units run's deadlines are its build's and units'. A run the record moved past since it
+		// was read has none of this fence: a later one's is armed with it.
+		if run.AgentID == nil || run.IsUnits() || d.superseded(run.ID, run.Fence()) {
 			continue
 		}
 		d.armBackstop(run)

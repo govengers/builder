@@ -94,6 +94,8 @@ func (d *AgentDispatch) movedOff(ctx context.Context, run model.Run, key uuid.UU
 	moved := run.Moved()
 	we.Bool("run.moved", true).String("run.moved_reason", moved.Reason)
 	d.mutex.Lock()
+	// A welcome's or a resume's read of the record from before the move still shows the run held.
+	d.markEndedMeanwhile(run.ID, endOfRun(run))
 	if held, found := d.running[run.ID]; found && held.agent == key && held.fence == fence {
 		d.drop(run.ID)
 	}
@@ -115,7 +117,7 @@ func (d *AgentDispatch) movedOff(ctx context.Context, run model.Run, key uuid.UU
 func (d *AgentDispatch) announceMoved(ctx context.Context, period uint64, run uuid.UUID, try int) {
 	announcing, cancel := d.announcingWithin(ctx, d.attemptTimeout)
 	defer cancel()
-	err := d.runs.AnnounceQueued(announcing, run)
+	err := d.announceQueued(announcing, run)
 	if err == nil {
 		return
 	}
