@@ -226,6 +226,12 @@ func (s *session) writeLink(listed entry, size int64) error {
 		return fmt.Errorf("%w: the link %s has a target with a NUL", ErrTree, listed.path)
 	}
 	if err := s.root.Symlink(string(target), listed.path); err != nil {
+		// The system's reason alone: its error quotes the target, which is the file's content, and
+		// this text goes to the agent's log.
+		var link *os.LinkError
+		if errors.As(err, &link) {
+			err = link.Err
+		}
 		return fmt.Errorf("workspace: create the link %s: %w", listed.path, err)
 	}
 	// The link's own time, never its target's: set without following it, by its path outside

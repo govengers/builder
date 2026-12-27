@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/hostshare"
@@ -291,4 +293,26 @@ func TestTheServerSourceServesProjectsAtOnce(t *testing.T) {
 	group.Wait()
 	require.NoError(t, failures[0])
 	require.NoError(t, failures[1])
+}
+
+func TestAFetchsFailureDoesNotNameTheRelaysToken(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	remote := serveObjects(t, server.data)
+	broken := func(writer http.ResponseWriter, _ *http.Request) bool {
+		writer.WriteHeader(http.StatusInternalServerError)
+		return true
+	}
+	remote.intercept.Store(&broken)
+	store := server.storeWith(t, func(options *hostshare.Options) { options.Source = remote.source(t, objectsKey) })
+
+	we := wideevent.Begin(nil, "agent.execution")
+	_, err := store.Fetch(wideevent.NewContext(t.Context(), we), server.project, "pin", commit)
+	we.Err("fetch.error", err)
+
+	require.ErrorIs(t, err, hostshare.ErrUnavailable)
+	require.Contains(t, err.Error(), "unable to access 'http://127.0.0.1:", "git's words are kept")
+	require.Contains(t, err.Error(), "/[withheld]/")
+	require.NotRegexp(t, `[0-9a-f]{32}/`, fmt.Sprint(we.FieldsMap()), "nothing on the event names it")
 }
