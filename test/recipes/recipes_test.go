@@ -301,6 +301,20 @@ func TestEveryEndToEndTestRunsInExactlyOnePart(t *testing.T) {
 	require.Positive(t, taken, "part-takeover runs no test")
 }
 
+// The programs of the end-to-end suite are built side by side, each by a recipe that hack/side-by-side.sh waits
+// for on its own, into a directory that holds nothing of an earlier run.
+func TestEveryProgramOfTheSuiteIsBuiltAnewByARecipeOfItsOwn(t *testing.T) {
+	t.Parallel()
+	source, err := os.ReadFile(filepath.Join("..", "..", "justfile"))
+	require.NoError(t, err)
+	justfile := string(source)
+
+	require.Contains(t, justfile, "\ne2e-build:\n    rm -rf sandbox/e2e-build\n    mkdir -p sandbox/e2e-build\n    JUST=\"{{just_executable()}}\" hack/side-by-side.sh {{e2e_programs}}\n\n")
+	require.Contains(t, justfile, "\ne2e_programs := \"_e2e-fakedocker _e2e-fakeengine _e2e-cli _e2e-suite-binary _e2e-server\"\n")
+	built := regexp.MustCompile(`(?m)^_e2e-(?:server|suite-binary|fakedocker|fakeengine|cli):\n    go (?:build|test -c) .*-o sandbox/e2e-build/.*\n\n`)
+	require.Len(t, built.FindAllString(justfile, -1), 5, "one command each: its exit status is the recipe's")
+}
+
 // requireUIPartRunsTestTypescriptAndTheJourneys holds part-ui, which runs neither recipe by its name: it takes them apart
 // so that dependencies are installed once and the frontend is type-checked and built once.
 func requireUIPartRunsTestTypescriptAndTheJourneys(t *testing.T, justfile string, dependencies map[string][]string) {

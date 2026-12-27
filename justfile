@@ -249,19 +249,29 @@ test-kubernetes-standbys *flags:
 
 # Coverage-instrumented server and compiled suite, equal bytes for equal code in the same directory: their hash says whether
 # the suite has anything new to test (TST-015). Without -trimpath, so they share the build cache with vet, lint and the tests.
-# The server, whose coverage build shares little with the rest, is built beside the others (hack/side-by-side.sh): a
-# failed build of either fails the recipe, its output in a block of its own
+# Every program is a recipe of its own, built beside the others (hack/side-by-side.sh), shortest first: a failed build of
+# any fails this recipe once all have ended, its output in a block of its own, and no test starts. What an earlier run
+# built goes first, so that no program of another tree can stand in for one that was not built
 e2e-build:
+    rm -rf sandbox/e2e-build
     mkdir -p sandbox/e2e-build
-    JUST="{{just_executable()}}" hack/side-by-side.sh _e2e-server _e2e-programs
+    JUST="{{just_executable()}}" hack/side-by-side.sh {{e2e_programs}}
+
+e2e_programs := "_e2e-fakedocker _e2e-fakeengine _e2e-cli _e2e-suite-binary _e2e-server"
 
 _e2e-server:
     go build -cover -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
 
-_e2e-programs:
+_e2e-suite-binary:
     go test -c -tags e2e -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
+
+_e2e-fakedocker:
     go build -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
+
+_e2e-fakeengine:
     go build -buildvcs=false -o sandbox/e2e-build/fakeengine ./test/fakeengine
+
+_e2e-cli:
     go build -buildvcs=false -o sandbox/e2e-build/builder ./cmd/builder
 
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
