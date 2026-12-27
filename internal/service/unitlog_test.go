@@ -90,6 +90,9 @@ func TestAUnitsRunsLogIsTheLeaders(t *testing.T) {
 	require.Regexp(t, `^\[builder\] FAIL example\.com/shop/u1 on agent-1 - whole log: builder log `, lines[3])
 	require.Equal(t, "--- FAIL: TestA", lines[4])
 
+	// The first server is stopped first: a look it still has to make would write the same file in
+	// the same store, where the one that takes over is another process with its own.
+	application.Stop()
 	// A server that takes over without the file claims every log the writing anew takes before it
 	// makes a line: the build's and each red unit's at once (B163).
 	mender, err := service.NewLogMender(application.Execution.Logs, nil)
