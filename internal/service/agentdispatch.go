@@ -119,10 +119,12 @@ type AgentDispatch struct {
 	// finishUnit and giveUpUnit end a build's or unit's assignment, heldUnits reads the ones
 	// agents hold, heldUnitsOf an agent's (the RunService's; a test's to drive); source decides
 	// what their ends mean (PR 4), nil for none.
-	finishUnit  func(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
-	giveUpUnit  func(ctx context.Context, id uuid.UUID, end model.GiveUp, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
-	heldUnits   func(ctx context.Context) ([]model.Assignment, error)
-	heldUnitsOf func(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error)
+	// finishOnAgent writes an M3 run's end as its agent reported it (RunService.FinishOnAgent).
+	finishOnAgent func(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict) (*model.Run, error)
+	finishUnit    func(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
+	giveUpUnit    func(ctx context.Context, id uuid.UUID, end model.GiveUp, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
+	heldUnits     func(ctx context.Context) ([]model.Assignment, error)
+	heldUnitsOf   func(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error)
 	// readAssignment reads an assignment of the record (RunService.AssignmentByID).
 	readAssignment func(ctx context.Context, id uuid.UUID) (*model.Assignment, error)
 	// logCopies are the standbys' copies of the logs, nil without them (B166).
@@ -298,7 +300,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID, takeRun: options.RunService.Assign,
 		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		mender: options.Mender, logCopies: options.LogCopies, ledSince: time.Now(), claims: map[logClaimKey]claimState{}, reached: map[logClaimKey]int64{}, decided: map[logClaimKey]time.Time{},
-		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
+		finishOnAgent: options.RunService.FinishOnAgent,
+		finishUnit:    options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
 		readAssignment:  options.RunService.AssignmentByID,
