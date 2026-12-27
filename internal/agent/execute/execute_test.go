@@ -1282,7 +1282,7 @@ func TestAPreparationWhoseSlowStartUsedItsBudgetUpIsErrored(t *testing.T) {
 	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
 		runtime.startTakes = 200 * time.Millisecond // slow on a busy host too
 		runtime.options = func(options execute.Options) execute.Options {
-			options.Emitter = wideevent.EmitterFunc(func(*wideevent.Event) { time.Sleep(time.Until(budget) + 50*time.Millisecond) })
+			options.Emitter = wideevent.EmitterFunc(func(*wideevent.Event) { time.Sleep(time.Until(budget)) })
 			return execute.WithSlowStart(options, time.Millisecond)
 		}
 		runtime.shapeJob = func(assignment *execute.Assignment) { assignment.PrepareBy = budget }
@@ -1291,6 +1291,36 @@ func TestAPreparationWhoseSlowStartUsedItsBudgetUpIsErrored(t *testing.T) {
 	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
 	require.Nil(t, runtime.started.Load(), "no command")
 }
+
+// The budget is judged by the clock: a context says that its deadline passed only once the deadline's
+// timer has run, which a loaded host delays, and no command starts in that gap either.
+func TestABudgetThatPassedBeforeItsTimerRanIsSpent(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript, startTakes: 200 * time.Millisecond}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	result := executor.Execute(timerNotRun{Context: t.Context(), deadline: time.Now().Add(100 * time.Millisecond)}, execute.Assignment{
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
+	require.Nil(t, runtime.started.Load(), "no command")
+	require.NoError(t, result.Release(t.Context()))
+}
+
+// timerNotRun is a context with a deadline whose timer never runs: Err stays nil past it.
+type timerNotRun struct {
+	context.Context //nolint:containedctx // it is a context itself, around the one it wraps
+	deadline        time.Time
+}
+
+func (c timerNotRun) Deadline() (time.Time, bool) { return c.deadline, true }
 
 // logEvents records the executor's word of each pair's log.
 type logEvents struct {
