@@ -67,6 +67,24 @@ func (f *front) work(ctx context.Context, running *application) error {
 	return running.leader.WhileLeading(ctx, running.worker.Run)
 }
 
+// drainProgress is where a drain is, for the event of a last resort that overtakes it.
+type drainProgress struct {
+	stage   string
+	started time.Time
+	// waited is when the waiting for what was under way ended, 0 before; past handoverCut the
+	// drain got its time late.
+	waited time.Duration
+}
+
+// reached notes the drain's next stage.
+func (f *front) reached(stage string) {
+	if progress := f.drain.Load(); progress != nil {
+		next := *progress
+		next.stage = stage
+		f.drain.Store(&next)
+	}
+}
+
 // drainForStandby drains a server with standbys, up to the cut: it answers new requests 503 from
 // now on, closes every socket, and waits for the requests and the jobs under way and for the
 // sockets' closing until handoverCut, never longer than they take, and none of them holds the cut
@@ -75,6 +93,7 @@ func (f *front) work(ctx context.Context, running *application) error {
 func (f *front) drainForStandby(ctx context.Context, accepted *acceptedConnections, sockets socketCloser, handOver func(context.Context)) {
 	f.lastResort = time.AfterFunc(handoverEnd, f.endNow)
 	started := time.Now()
+	f.drain.Store(&drainProgress{stage: "answers", started: started})
 	f.SetDraining()
 	we := wideevent.Begin(f.emitter, "shutdown.handover")
 	defer we.Emit()
@@ -87,23 +106,28 @@ func (f *front) drainForStandby(ctx context.Context, accepted *acceptedConnectio
 	case <-answered:
 	case <-bounded.Done():
 	}
+	f.reached("jobs")
 	if running := f.jobs.Load(); running != nil {
 		select {
 		case <-*running:
 		case <-bounded.Done():
 		}
 	}
+	f.reached("sockets")
 	switch err, ok := closedBy(bounded, closed); {
 	case !ok:
 		we.Bool("shutdown.sockets_unclosed", true).Bool("degraded", true)
 	case err != nil:
 		we.Err("shutdown.socket_error", err).Bool("degraded", true) // cut with the rest
 	}
+	f.drain.Store(&drainProgress{stage: "cut", started: started, waited: time.Since(started)})
 	we.Int("shutdown.cut_connections", accepted.cut()).Int64("shutdown.in_flight_ms", time.Since(started).Milliseconds()).Success()
 	// What was answered is all there is to hand over now; the last resort must not overtake it.
 	last, stop := context.WithDeadline(ctx, started.Add(handoverEnd-handoverSlack))
 	defer stop()
+	f.reached("hand_over")
 	handOver(last)
+	f.reached("writers")
 }
 
 // closedBy waits for the sockets' closing until ctx ends, and answers its result and whether

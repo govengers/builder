@@ -69,6 +69,8 @@ type front struct {
 	standbys    bool
 	exit        func(code int) // os.Exit, in run behind the output's last write (B173); a test's own
 	lastResort  *time.Timer    // ends a drain that did not end; nil before one
+	// drain is where the drain with standbys is, nil before one.
+	drain atomic.Pointer[drainProgress]
 	// cut ends at a drain's cut what writes, and the jobs under way with it; nil without standbys,
 	// where the jobs have a drain of their own.
 	cut context.Context //nolint:containedctx // one lifetime of the process, set before the application is wired
@@ -361,7 +363,12 @@ func (f *front) leave(after time.Duration) {
 		defer close(told)
 		defer func() { _ = recover() }() // CON-001: the process ends anyway
 		we := wideevent.Begin(f.emitter, "shutdown.forced")
-		we.Int64("shutdown.after_ms", after.Milliseconds()).Bool("degraded", true).Success()
+		we.Int64("shutdown.after_ms", after.Milliseconds()).Bool("degraded", true)
+		if progress := f.drain.Load(); progress != nil {
+			we.String("shutdown.stage", progress.stage).Int64("shutdown.elapsed_ms", time.Since(progress.started).Milliseconds()).
+				Int64("shutdown.waited_ms", progress.waited.Milliseconds())
+		}
+		we.Success()
 		we.Emit()
 	}()
 	select {

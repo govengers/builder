@@ -928,6 +928,7 @@ func serve(ctx context.Context, front *front, values *configuration, listening l
 		_ = front.api.Close()           // it answered 503 until now; the lock goes next
 		_ = front.replicaServer.Close() // behind the handover, which needed it
 	}
+	front.reached("release")
 	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).
 	front.close()
 	front.ended()
