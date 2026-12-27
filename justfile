@@ -186,9 +186,12 @@ service_parallel := "16"
 # part-service by the program the part `build` left, which is where the part that needs it finds it. The tree of such a
 # part will hold only hack/service-inputs: a shard whose tests open another file of the repository is red, and the file is
 # added there. part-service stays until the project's recipe on the server needs `build`
+# GOGC=200: the test binary collects half as often. Over two alternating pairs of whole checks the service shards took
+# 1124 instead of 1164 processor seconds (the test binary 422 instead of 451), with at most 2 GiB of memory a shard,
+# 0.1 GiB more on average; the wall time of a check did not change
 part-service-built binary="/opt/builder/inputs/build/sandbox/service.test":
     mkdir -p sandbox
-    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json -test.parallel={{service_parallel}}
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- env GOGC=200 hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json -test.parallel={{service_parallel}}
     "{{just_executable()}}" test-budget sandbox/service.json
 
 # Every other package's unit tests
