@@ -73,7 +73,7 @@ type unitsSetup struct {
 
 func newUnitsSetup(t *testing.T, afterFunc func(time.Duration, func()) func() bool) *unitsSetup {
 	t.Helper()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	decided := &decisions{}

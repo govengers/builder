@@ -19,7 +19,7 @@ import (
 // push, says so on its event, and the next pushed run is judged (B75).
 func TestTheStartRemovesAStalePackedRefsLockBeforeTheFirstAccept(t *testing.T) {
 	t.Parallel()
-	database, data := postgres.Database(t), t.TempDir()
+	database, data := maintained.Database(t), t.TempDir()
 	first := startWith(t, launch{database: database, data: data, until: "startup.lead"})
 	created, err := first.client(t, adminKey).CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
 		recipe("check", 60, "sh", "-c", "echo ok"),

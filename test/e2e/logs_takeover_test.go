@@ -24,7 +24,7 @@ import (
 // of it: the reader gets the longer one (B163).
 func TestATakeoverReadsTheLongerCopyOfALogFromAnotherServer(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	next := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	other := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
@@ -109,7 +109,7 @@ func judgedGreen(t *testing.T, leader *builder, admin *apiclient.Client, agent u
 // connection (B166).
 func TestAStandbyCopiesALogAsItsRunEnds(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	next := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	admin, agent := dialBuilder(t, leader, recipe("check", 60, "true"))
@@ -129,7 +129,7 @@ func TestAStandbyCopiesALogAsItsRunEnds(t *testing.T) {
 // writing (B163).
 func TestARaiseWritesAFormerLeadersPartOfASplitRunsLogAnew(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	next := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	split := recipe("check", 60, "true")

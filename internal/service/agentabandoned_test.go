@@ -143,7 +143,7 @@ type installation struct {
 
 func newInstallation(t *testing.T) installation {
 	t.Helper()
-	return installation{t: t, url: postgres.Database(t), data: t.TempDir(), id: uuid.New()}
+	return installation{t: t, url: maintained.Database(t), data: t.TempDir(), id: uuid.New()}
 }
 
 // lead starts the server that leads the installation now; plan is its units planning, if any.

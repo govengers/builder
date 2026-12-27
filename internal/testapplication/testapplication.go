@@ -151,7 +151,7 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 // NewWithExecution is New with the execution configured.
 func NewWithExecution(t *testing.T, database *postgrestest.Server, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
-	pool, bounds := watchedPool(t, testdatabase.Pool(t, database))
+	pool, bounds := watchedPool(t, testdatabase.Pool(t, testdatabase.Maintained(database)))
 	return build(t, foundation{pool: pool, bounds: bounds, events: &Events{}}, options, changes...)
 }
 

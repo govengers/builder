@@ -303,7 +303,7 @@ func TestAStalledUploadRequestIsAnswered503(t *testing.T) {
 // leadership from the database's side; it does not lead again during the test.
 func leadingWithAnAgent(t *testing.T) (held heldRun, lose func()) {
 	t.Helper()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer, err := pgx.Connect(t.Context(), url)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = observer.Close(context.WithoutCancel(t.Context())) })

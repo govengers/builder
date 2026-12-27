@@ -234,7 +234,7 @@ func TestAnAnswerMadeFromTheRecordEndsNoLog(t *testing.T) {
 func twoServers(t *testing.T) (unwritten, *testapplication.Application, testapplication.LeadingOptions) {
 	t.Helper()
 	options := testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
+		URL: maintained.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
 		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentUnits: &planOf{units: 1}, UnitLogsLeft: true, DataDirectory: t.TempDir()},
 	}
 	first := testapplication.NewLeading(t, options)
@@ -315,7 +315,7 @@ func TestTheNextServerTakesTheRestOfABuildsLog(t *testing.T) {
 // it of one.
 func TestAResumedServerWritesTheLogsItFindsOwed(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{

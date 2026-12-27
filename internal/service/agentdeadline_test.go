@@ -223,7 +223,7 @@ func TestARevokedAgentsRunsEndAtOnce(t *testing.T) {
 // (B85).
 func TestAResumeArmsTheGraceOfAnAgentWithoutAConnection(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	afterFunc, armed := deadlines()
@@ -318,7 +318,7 @@ func TestAStaleGraceCallbackActsOnNothing(t *testing.T) {
 // found at the resume: its runs end "the agent's key was revoked", without the grace (B82).
 func TestARevocationMissedInAPauseEndsTheRunsAtTheResume(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	afterFunc, _ := deadlines()
@@ -364,7 +364,7 @@ func TestAHeldRunTheRecordHasQueuedIsSettledAndReported(t *testing.T) {
 // a resume reads it running on the agent's session (B85, B86).
 func TestAnAbandonedRunIsNotDeliveredAgainByAResume(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	afterFunc, _ := deadlines()

@@ -21,7 +21,7 @@ import (
 func TestTakeoverNotOnAnOutputNobodyReads(t *testing.T) {
 	t.Parallel()
 	command := serverCommand(t, launch{
-		database: postgres.Database(t) + replicating, data: t.TempDir(),
+		database: maintained.Database(t) + replicating, data: t.TempDir(),
 		environment: standbys,
 	})
 	pipe, err := command.StderrPipe()

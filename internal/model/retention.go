@@ -2,6 +2,9 @@ package model
 
 import "time"
 
+// FactDaysAhead is how many days after today the facts' maintenance creates partitions for.
+const FactDaysAhead = 7
+
 // Retained is what FACT_RETENTION_DAYS keeps at an instant (B118), one cutoff for the facts and the
 // rollups: the days of the server's time zone from FirstDay on, which begins at FirstStart, and
 // every UTC partition of the facts that overlaps one of them, from FirstPartition on (the UTC day

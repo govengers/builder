@@ -96,7 +96,7 @@ func TestAClosingPartGoesBeforeTheRunsQueuedAfterItsSplitRun(t *testing.T) {
 func TestAClosingPartKeepsItsTurnOverARestart(t *testing.T) {
 	t.Parallel()
 	options := testapplication.LeadingOptions{
-		URL: postgres.Database(t), Installation: uuid.New(), Events: &testapplication.Events{},
+		URL: maintained.Database(t), Installation: uuid.New(), Events: &testapplication.Events{},
 		Execution: testapplication.ExecutionOptions{OnAgents: true},
 	}
 	application := testapplication.NewLeading(t, options)

@@ -51,7 +51,7 @@ func (b *builder) event(name string) map[string]any {
 
 func TestAServerWithAnotherInstallationIdRefusesTheDatabase(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t)
+	database := maintained.Database(t)
 	first := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead"})
 	installation, err := os.ReadFile(filepath.Join(first.data, "installation-id"))
 	require.NoError(t, err)
@@ -66,7 +66,7 @@ func TestAServerWithAnotherInstallationIdRefusesTheDatabase(t *testing.T) {
 
 func TestASecondServerOnTheDataDirectoryIsAStandbyUntilTheFirstEnds(t *testing.T) {
 	t.Parallel()
-	database, data := postgres.Database(t), t.TempDir()
+	database, data := maintained.Database(t), t.TempDir()
 	first := startWith(t, launch{database: database, data: data, until: "startup.lead"})
 	second := startWith(t, launch{database: database, data: data, until: "startup.data_lock"})
 

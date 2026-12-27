@@ -94,7 +94,7 @@ func TestALeaderThatStopsIsAcknowledgedByItsStandby(t *testing.T) {
 // of its data directory runs for as long as the server does (B166).
 func TestAPausedLeaderWithStandbysLeadsAgain(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	server := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	// A check that ended with the follower would be too old by now.
 	time.Sleep(10 * time.Second) //nolint:forbidigo // the check's age is what is tested
@@ -128,7 +128,7 @@ func TestAStandbyIsCompleteAfterATakeover(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			database := postgres.Database(t) + replicating
+			database := maintained.Database(t) + replicating
 			leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 			standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 			standby.awaitCopies(t)
@@ -147,7 +147,7 @@ func TestAStandbyIsCompleteAfterATakeover(t *testing.T) {
 // its own disk as it led (B166).
 func TestTheOnlyServerIsCompleteAfterARestart(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	data := t.TempDir()
 	server := startWith(t, launch{database: database, data: data, until: "startup.lead", environment: standbys})
 	require.Eventually(t, func() bool {
@@ -171,7 +171,7 @@ func named(name string) func(event map[string]any) bool {
 // address a leader reports, which a standby dials, is that port (B166).
 func TestTheRoutesBetweenReplicasAreOnTheirOwnPort(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	standby.awaitCopies(t)
@@ -211,7 +211,7 @@ const (
 // to its cut.
 func TestALeaderThatStopsGoesOnMarkingItsCopies(t *testing.T) {
 	t.Parallel()
-	database, data := postgres.Database(t)+replicating, t.TempDir()
+	database, data := maintained.Database(t)+replicating, t.TempDir()
 	server := startWith(t, launch{database: database, data: data, until: "startup.lead", environment: standbys})
 	mark := filepath.Join(data, "copied-until")
 	marked := func() (time.Time, bool) {

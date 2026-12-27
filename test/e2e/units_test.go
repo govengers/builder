@@ -205,7 +205,7 @@ func TestAUnitsRunOutlivesALostAgent(t *testing.T) {
 func unitsRunLosingAnAgent(t *testing.T, outcome units.Outcome, timedOut bool, exit int) {
 	t.Helper()
 	server := startWith(t, launch{
-		database: postgres.Database(t), data: t.TempDir(), until: "startup.lead",
+		database: maintained.Database(t), data: t.TempDir(), until: "startup.lead",
 		without: []string{"EXECUTION"},
 		// no floor under the free disk of the host that runs the suite
 		environment: []string{"DOCKER_BINARY=/nonexistent/docker", "BLOB_DISK_FLOOR_GIBIBYTES=0"},

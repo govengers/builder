@@ -67,7 +67,7 @@ func TestAReceiveEndsWithItsContextThoughItsBodyStaysSilent(t *testing.T) {
 // interrupted, and the push's event says so.
 func TestAPushWithAStalledBodyEndsWhenTheServerPauses(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	// A git that says when receive-pack starts reading a push, so the pause meets it reading.
