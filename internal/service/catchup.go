@@ -265,8 +265,10 @@ func (c *CatchUp) Forget() {
 // leftBehind is one project's share of the catch-up.
 type leftBehind struct {
 	pushes []uuid.UUID // oldest first
-	runs   []model.Run // the open ones, waiting with a kept push, queued or running: a parent before its parts
-	open   bool        // the first pass is done; guarded by CatchUp.mutex
+	// over is what the kept push of a run that was over when the period began holds.
+	over map[uuid.UUID]model.Snapshot
+	runs []model.Run // the open ones, waiting with a kept push, queued or running: a parent before its parts
+	open bool        // the first pass is done; guarded by CatchUp.mutex
 	// What the tries found, one of them at a time, true for the whole period: here, the runs whose
 	// files are on this disk, the runs of the other kept pushes among them; out, those let out; ended,
 	// those that are over.
@@ -440,7 +442,7 @@ func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid
 	projects := map[uuid.UUID]*leftBehind{}
 	shareOf := func(project uuid.UUID) *leftBehind {
 		if projects[project] == nil {
-			projects[project] = &leftBehind{here: map[uuid.UUID]bool{}, out: map[uuid.UUID]bool{}, ended: map[uuid.UUID]bool{}, other: map[uuid.UUID]string{}, headers: map[uuid.UUID]model.Snapshot{}, slowReplays: map[uuid.UUID]bool{}, slowProofs: map[uuid.UUID]bool{}, slowOuts: map[uuid.UUID]bool{}}
+			projects[project] = &leftBehind{over: map[uuid.UUID]model.Snapshot{}, here: map[uuid.UUID]bool{}, out: map[uuid.UUID]bool{}, ended: map[uuid.UUID]bool{}, other: map[uuid.UUID]string{}, headers: map[uuid.UUID]model.Snapshot{}, slowReplays: map[uuid.UUID]bool{}, slowProofs: map[uuid.UUID]bool{}, slowOuts: map[uuid.UUID]bool{}}
 		}
 		return projects[project]
 	}
@@ -456,6 +458,15 @@ func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid
 	runs, err := c.runs.InStatesEachPageWithin(ctx, c.loading, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
 	if err != nil {
 		return nil, nil, err
+	}
+	open := make(map[uuid.UUID]bool, len(runs))
+	for _, run := range runs {
+		open[run.ID] = true
+	}
+	for _, push := range pushes {
+		if !open[push.Run] {
+			shareOf(push.Project).over[push.Run] = push.Holds
+		}
 	}
 	former := make(map[uuid.UUID]bool, len(runs))
 	for _, parts := range []bool{false, true} {
