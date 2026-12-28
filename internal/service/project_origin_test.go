@@ -124,6 +124,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	published := make(chan error, 1)
 	go func() { _, err := publisher.Publish(t.Context(), publication); published <- err }()
 	testapplication.Receive(t, store.holding, testapplication.AwaitDeadline, "the publication waits for its hold")
+	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // nothing is to follow the hold, and nothing would say so
 
 	moved, err := projects.Update(ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 	require.NoError(t, err)
@@ -496,6 +497,7 @@ func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T
 		published <- err
 	}()
 	testapplication.Receive(t, store.holding, testapplication.AwaitDeadline, "the publication waits for its hold")
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // as above
 	engine, err := fixture.pool.Begin(t.Context())
 	require.NoError(t, err)
 
@@ -586,6 +588,7 @@ func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing
 	}()
 	require.Eventually(t, func() bool { return fixture.locks.Held(fixture.created.ID) }, testapplication.AwaitDeadline, time.Millisecond,
 		"the other change holds the project's lock")
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room for it to wait for the row, which its lock does not say
 	require.Empty(t, other, "and still waits for the row")
 
 	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}}) // its second call asks for the lock

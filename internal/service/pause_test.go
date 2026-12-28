@@ -1121,6 +1121,7 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 	require.Error(t, testapplication.Receive(t, saved, 30*time.Second, "the dropped save's answer"))
 	// The server notices the dropped connection by its own read of it, and then ends the request.
 	testapplication.Receive(t, gone, testapplication.AwaitDeadline, "the server's end of the dropped request")
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a commit bound to the request would react now, and nothing says it did not
 	_, err := observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
 	require.NoError(t, err)
 	awaitFilters(t, observer, 1)

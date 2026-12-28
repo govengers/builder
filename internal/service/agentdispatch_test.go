@@ -580,7 +580,7 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
 		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration {
 			once.Do(func() { close(failed) }) // asked only after a failed attempt
-			return 100 * time.Millisecond
+			return time.Second                // the ladder's first rung
 		}},
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
@@ -606,6 +606,7 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	testapplication.Receive(t, failed, testapplication.AwaitDeadline, "the verdict's first attempt fails on the pause")
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // whatever the failure sets off besides has this long
 
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)

@@ -251,6 +251,7 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		// one there is to wait for.
 		require.Eventually(t, func() bool { return refusals(application.Events) > met }, testapplication.AwaitDeadline, 5*time.Millisecond,
 			"%s: no look met the refusal", refused.name)
+		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the ladder's first rung meets the refusal too, and says nothing
 		during := sizes()
 		restore()
 		require.True(t, setup.owed(t), "%s: settled while it could not be read", refused.name)
