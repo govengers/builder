@@ -22,6 +22,9 @@ type waitingRun struct {
 	// take; strandedSince is since when no connected one can, the zero time while one can.
 	follows       bool
 	strandedSince time.Time
+	// prepares says the run is a part that others need, which the agents' dispatch places apart
+	// (agentplacement.go).
+	prepares bool
 	// moved is why the run left an agent, which it never goes to again; nil for one that did not.
 	moved    *model.Moved
 	queuedAt time.Time

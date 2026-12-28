@@ -121,7 +121,7 @@ func TestAStartsReconciliationCountsAnEndedRunAsEnded(t *testing.T) {
 	trees := &scriptedTrees{held: 1, release: make(chan struct{})}
 	defer close(trees.release)
 	options := testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
+		URL: maintained.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
 		Execution: testapplication.ExecutionOptions{AfterFunc: neverFires, DataDirectory: t.TempDir()},
 	}
 	first := testapplication.NewLeading(t, options)

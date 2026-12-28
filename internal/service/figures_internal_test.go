@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testcost"
 )
 
 func TestTheDaysOfTheFiguresFollowTheCalendar(t *testing.T) {
@@ -118,21 +119,24 @@ func BenchmarkFiguresInsertAtCapacity(b *testing.B) {
 	}
 }
 
-// insertAtCapacityBound is the stated bound of an insert and a removal at capacity, both under
-// the figures' lock on the Dispatcher's goroutine (BenchmarkFiguresInsertAtCapacity).
-const insertAtCapacityBound = time.Millisecond
-
-func TestFiguresInsertAtCapacityStaysBounded(t *testing.T) {
-	t.Parallel()
-	samples := fullSamples(maximumSamples - 1)
-	result := testing.Benchmark(func(b *testing.B) {
-		for b.Loop() {
-			samples.add(0, false)
-			samples.remove(0)
+// An insert and a removal, both under the figures' lock on the Dispatcher's goroutine, cost at
+// capacity about what they cost at a hundredth of it, where samples that move with every insert,
+// as one sorted slice does, cost up to a hundred times as much (testcost.Fastest).
+func TestFiguresInsertAtCapacityStaysBounded(t *testing.T) { //nolint:paralleltest // it measures the process's time
+	small, full := fullSamples(maximumSamples/100-1), fullSamples(maximumSamples-1)
+	putAndTake := func(samples *sortedDurations) func() {
+		return func() {
+			for range 20_000 {
+				samples.add(0, false)
+				samples.remove(0)
+			}
 		}
-	})
-	require.Equal(t, maximumSamples-1, samples.len())
-	require.Less(t, time.Duration(result.NsPerOp()), insertAtCapacityBound, "%s per insert and removal at capacity", time.Duration(result.NsPerOp()))
+	}
+	fastestSmall, fastestFull := testcost.Fastest(t, 5, putAndTake(&small), putAndTake(&full))
+	require.Equal(t, maximumSamples/100-1, small.len())
+	require.Equal(t, maximumSamples-1, full.len())
+	t.Logf("at a hundredth of the capacity %v, at capacity %v", fastestSmall, fastestFull)
+	require.Less(t, fastestFull, 4*fastestSmall, "a hundred times the samples: an insert moves no more of them")
 }
 
 func TestFiguresObservedWhileRebuildingKeepTheNewestReadOfARun(t *testing.T) {

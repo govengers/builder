@@ -26,7 +26,7 @@ import (
 func TestTheServerWithoutExecutionRunsWithTheAgentsAndNoRuntime(t *testing.T) {
 	t.Parallel()
 	server := startWith(t, launch{
-		database: postgres.Database(t), data: t.TempDir(), until: "startup.lead",
+		database: maintained.Database(t), data: t.TempDir(), until: "startup.lead",
 		without: []string{"EXECUTION"}, environment: []string{"DOCKER_BINARY=/nonexistent/docker"},
 	})
 	said := server.events.await(t, 30*time.Second, func(event map[string]any) bool { return event["name"] == "startup.execution" })

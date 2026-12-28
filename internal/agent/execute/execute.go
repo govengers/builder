@@ -849,10 +849,19 @@ func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment 
 		return 0, &SummaryError{Summary: fmt.Sprintf("the image's home is over %d GiB or %d entries, or nests over %d directories deep: "+
 			"more than a sandbox copies", homecopy.MaximumBytes>>30, homecopy.MaximumEntries, homecopy.MaximumDepth), Err: err}
 	}
-	if err = cmp.Or(err, ctx.Err()); err != nil { // a start that came too late is a failed preparation too
+	if err = cmp.Or(err, ctx.Err(), overdue(ctx)); err != nil { // a start that came too late is a failed preparation too
 		return 0, err
 	}
 	return took, nil
+}
+
+// overdue is context.DeadlineExceeded once the clock passed ctx's deadline: ctx.Err() says so only
+// after the deadline's timer has run, which a loaded host delays.
+func overdue(ctx context.Context) error {
+	if deadline, bounded := ctx.Deadline(); bounded && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // saySlowStart says a container start that took longer than slowStart, however it ended.

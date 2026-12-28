@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -439,4 +441,77 @@ func (m *LogMender) OnClaim(hook func(logs []OwedLog)) {
 // package.
 func (d *Dispatcher) BoundAnnouncements(within func(context.Context, time.Duration) (context.Context, context.CancelFunc)) {
 	d.agents.(*AgentDispatch).announcingWithin = within
+}
+
+// AfterNextRunningRead calls hook once, when the dispatch has read an agent's running runs and
+// before it takes them.
+func (d *Dispatcher) AfterNextRunningRead(hook func()) {
+	agents := d.agents.(*AgentDispatch)
+	read, once := agents.runningOf, sync.Once{}
+	agents.runningOf = func(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+		running, err := read(ctx, agent)
+		once.Do(hook)
+		return running, err
+	}
+}
+
+// BeforeNextMovedAnnouncement calls hook once, before the dispatch announces a moved run.
+func (d *Dispatcher) BeforeNextMovedAnnouncement(hook func()) {
+	agents := d.agents.(*AgentDispatch)
+	announce, once := agents.announceQueued, sync.Once{}
+	agents.announceQueued = func(ctx context.Context, run uuid.UUID) error {
+		once.Do(hook)
+		return announce(ctx, run)
+	}
+}
+
+// Reread reads the record again as the end of a pause does (Agents.Resumed).
+func (d *Dispatcher) Reread(ctx context.Context) []error { return d.agents.Resumed(ctx) }
+
+// AfterNextMoveOff calls hook once, when the write that moves a run off its agent has committed and
+// before the dispatch takes it.
+func (d *Dispatcher) AfterNextMoveOff(hook func()) {
+	agents := d.agents.(*AgentDispatch)
+	move, once := agents.moveRunOff, sync.Once{}
+	agents.moveRunOff = func(ctx context.Context, id uuid.UUID, moved model.Moved, fence int64) (*model.Run, error) {
+		run, err := move(ctx, id, moved, fence)
+		once.Do(hook)
+		return run, err
+	}
+}
+
+// AfterNextTake calls hook once, when a run's assignment is written and before the dispatch
+// registers it.
+func (d *Dispatcher) AfterNextTake(hook func()) {
+	agents := d.agents.(*AgentDispatch)
+	take, once := agents.takeRun, sync.Once{}
+	agents.takeRun = func(ctx context.Context, id uuid.UUID, given AgentTake) (*model.Run, error) {
+		run, err := take(ctx, id, given)
+		once.Do(hook)
+		return run, err
+	}
+}
+
+// MarkNextRunRead has the dispatch read a run, the next time it does, with the context mark answers.
+func (d *Dispatcher) MarkNextRunRead(mark func(context.Context) context.Context) {
+	agents := d.agents.(*AgentDispatch)
+	read, marked := agents.readRun, atomic.Bool{}
+	agents.readRun = func(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+		if marked.CompareAndSwap(false, true) {
+			return read(mark(ctx), id)
+		}
+		return read(ctx, id)
+	}
+}
+
+// MarkNextRunningRead is MarkNextRunRead for the read of an agent's running runs.
+func (d *Dispatcher) MarkNextRunningRead(mark func(context.Context) context.Context) {
+	agents := d.agents.(*AgentDispatch)
+	read, marked := agents.runningOf, atomic.Bool{}
+	agents.runningOf = func(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+		if marked.CompareAndSwap(false, true) {
+			return read(mark(ctx), agent)
+		}
+		return read(ctx, agent)
+	}
 }

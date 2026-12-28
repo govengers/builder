@@ -508,7 +508,7 @@ func mustKeys(t *testing.T, application *testapplication.Application, project uu
 // delivered and its verdict ends it (B83, B86).
 func TestAResumeAdoptsARunningRunWithoutItsAssignment(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -546,7 +546,7 @@ func TestAResumeAdoptsARunningRunWithoutItsAssignment(t *testing.T) {
 // (B81, B86).
 func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -671,7 +671,7 @@ func pausedLeading(t *testing.T) (*testapplication.Application, *pgx.Conn, gate)
 // pausedLeadingWith is pausedLeading with the execution's options.
 func pausedLeadingWith(t *testing.T, execution testapplication.ExecutionOptions) (*testapplication.Application, *pgx.Conn, gate) {
 	t.Helper()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: execution,
@@ -1016,7 +1016,7 @@ func TestADrainedAnswerFollowsAReassignment(t *testing.T) {
 // again: the dispatch resumes before that, so the start of the leading has to wake it (B81, B153).
 func TestADrainReportedWhilePausedIsAnsweredOnceTheServerLeadsAgain(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	// after the pause no change feed listens again until the test ends: `drained` must not need one

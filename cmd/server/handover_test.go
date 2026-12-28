@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -278,6 +279,27 @@ func TestTheHandOverComesBehindTheCut(t *testing.T) {
 
 		require.True(t, handedOver)
 	})
+}
+
+// A drain the last resort overtakes says where it was, how long it had run and how long it waited
+// for what was under way: a host that stood still shows, or the step that held.
+func TestTheLastResortSaysWhereTheDrainWas(t *testing.T) {
+	t.Parallel()
+	server := newCuttable(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		running := make(chan struct{}) // a job that does not end: the drain waits until the cut
+		server.front.jobs.Store(&running)
+		held := server.hold(t)
+
+		server.front.drainForStandby(t.Context(), server.accepted, atOnce{}, func(context.Context) { <-held })
+		server.front.ended()
+
+		require.EqualValues(t, 1, server.forced.Load())
+	})
+	require.Contains(t, server.events.String(), `"stage":"hand_over"`)
+	require.Contains(t, server.events.String(), fmt.Sprintf(`"elapsed_ms":%d`, handoverEnd.Milliseconds()))
+	require.Contains(t, server.events.String(), fmt.Sprintf(`"waited_ms":%d`, handoverCut.Milliseconds()))
 }
 
 func closed() chan struct{} {

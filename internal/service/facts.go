@@ -26,7 +26,6 @@ type RunObserver interface {
 // The fact records' bounds: the days created ahead, the partitions one maintenance drops at most,
 // the batches waiting for the writer, and the attempts of one batch.
 const (
-	factDaysAhead    = 7
 	factMaximumDrops = 7
 	// factMaintenanceBatch is the most rows one maintenance step moves or deletes, a few seconds of work.
 	factMaintenanceBatch = 10_000
@@ -319,7 +318,7 @@ func (s *FactService) Housekeep(ctx context.Context) error {
 // was running on run_facts and this one did nothing. A table that fails keeps the others going.
 func (s *FactService) Maintain(ctx context.Context) (bool, error) {
 	policy := repository.MaintenancePolicy{
-		DaysAhead: factDaysAhead, FirstDay: s.retained(s.now()).FirstPartition, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
+		DaysAhead: model.FactDaysAhead, FirstDay: s.retained(s.now()).FirstPartition, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
 	}
 	var maintained bool
 	var failures []error

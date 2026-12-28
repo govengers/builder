@@ -53,7 +53,7 @@ const standstillBudget = 40 * time.Second
 
 func startStandbys(t *testing.T) (leader, standby *builder) {
 	t.Helper()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader = startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	standby = startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	standby.awaitCopies(t)
@@ -96,7 +96,7 @@ func TestAStandbyLeadsWhenTheLeaderIsKilled(t *testing.T) {
 // a directory of another installation refuses the start.
 func TestStandbysTakeTheInstallationFromTheDatabase(t *testing.T) {
 	t.Parallel()
-	database, foreign := postgres.Database(t)+replicating, t.TempDir()
+	database, foreign := maintained.Database(t)+replicating, t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(foreign, "installation-id"), []byte("0123abcd-0000-4000-8000-00000000ffff\n"), 0o600))
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
@@ -244,7 +244,7 @@ func TestServersStartedAtOnceOnAnEmptyDatabaseTakeOneInstallation(t *testing.T) 
 // A server refused for its directory's id wrote nothing to the database (B160).
 func TestADirectoryOfAnotherInstallationWritesNothing(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t) + replicating
+	url := maintained.Database(t) + replicating
 	_, err := leadership.Installation(t.Context(), &leadership.SettleOptions{DatabaseURL: url, Candidate: uuid.New(), Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(), Emitter: &testapplication.Events{}})
 	require.NoError(t, err)
 	connection, err := pgx.Connect(t.Context(), url)
@@ -268,7 +268,7 @@ func TestADirectoryOfAnotherInstallationWritesNothing(t *testing.T) {
 // repositories on the standby's disk, which it has looked through before it waits (B160).
 func TestATakeoverWithManyRepositoriesStaysWithinItsBudget(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	admin := leader.client(t, adminKey)
 	data := t.TempDir()
@@ -416,7 +416,7 @@ func TestAStoppedLeaderCutsARequestThatNeverEnds(t *testing.T) {
 // The test holds the row of the pushed run, so that the push's update of it waits, and nothing else.
 func TestAStoppedLeaderCutsAPushBeforeItsRunIsCommitted(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	admin := leader.client(t, adminKey)

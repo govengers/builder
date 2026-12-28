@@ -183,23 +183,42 @@ tests:
           - exp_labels: {severity: warning, job: builder, instance: a}
             exp_annotations: {summary: "1 other EndpointSlices of the Service get requests; delete them"}
 
-  # two leaders for half a minute between two full minutes: seen, since the group is evaluated every 15 s
-  - name: two leaders for a short while
+  # the leader's pod is gone, its last value counts on for half a minute beside its successor's
+  - name: a dead pod's last value beside the new leader
+    interval: 15s
+    input_series:
+      - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
+        values: "1x6 stale"
+      - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
+        values: "0x4 1x10"
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: BuilderTwoLeaders
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BuilderTwoLeaders
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BuilderTwoLeaders
+        exp_alerts: []
+
+  # two servers that both go on saying they lead
+  - name: two leaders
     interval: 15s
     input_series:
       - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
         values: "1x12"
       - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
-        values: "0x4 1x1 0x6"
+        values: "0x4 1x7"
     alert_rule_test:
-      - eval_time: 1m30s
+      - eval_time: 1m45s
+        alertname: BuilderTwoLeaders
+        exp_alerts: []
+      - eval_time: 2m
         alertname: BuilderTwoLeaders
         exp_alerts:
           - exp_labels: {severity: critical, job: builder}
             exp_annotations: {summary: "2 servers say they lead"}
-      - eval_time: 2m
-        alertname: BuilderTwoLeaders
-        exp_alerts: []
 
   # another installation that is healthy hides no missing one
   - name: the expected installation is gone beside a healthy one
@@ -262,4 +281,90 @@ tests:
               summary: "no standby has had complete copies for 10 minutes"
       - eval_time: 15m
         alertname: BuilderNoCompleteStandby
+        exp_alerts: []
+
+  # Two installations one Prometheus reads: the figures of "builder" are bad, those of "other" are not, and
+  # only "builder" is told. Added up, the good ones would hide or join the bad.
+  - name: runs errored, fetches failed and runs lost are counted by installation
+    interval: 1m
+    input_series:
+      - series: 'builder_sandbox_failures_total{job="builder",instance="a",class="image"}'
+        values: "0x5 4x10"
+      - series: 'builder_sandbox_failures_total{job="other",instance="b",class="image"}'
+        values: "0x5 3x10"
+      - series: 'builder_origin_fetches_total{job="builder",instance="a",step="protected",outcome="failed"}'
+        values: "0x5 6x10"
+      - series: 'builder_origin_fetches_total{job="other",instance="b",step="protected",outcome="failed"}'
+        values: "0x5 5x10"
+      - series: 'builder_runs_lost_total{job="builder",instance="a",reason="agent_lost"}'
+        values: "0x5 2x10"
+      - series: 'builder_runs_lost_total{job="other",instance="b",reason="agent_lost"}'
+        values: "0x15"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BuilderRunsErrored
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder}
+            exp_annotations: {summary: "4 runs errored by the infrastructure in 30 minutes"}
+      - eval_time: 10m
+        alertname: BuilderOriginFetchesFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder}
+            exp_annotations: {summary: "6 fetches of the origins' protected branches failed in an hour"}
+      - eval_time: 10m
+        alertname: BuilderRunsLost
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder, reason: agent_lost}
+            exp_annotations: {summary: "2 runs lost their agent (agent_lost) in 30 minutes"}
+
+  - name: slow verdicts and a stale mirror are judged by installation
+    interval: 1m
+    input_series:
+      - series: 'builder_runs_stage_duration_seconds_bucket{job="builder",instance="a",stage="verdict",le="900"}'
+        values: "0x100"
+      - series: 'builder_runs_stage_duration_seconds_bucket{job="builder",instance="a",stage="verdict",le="1800"}'
+        values: "0+10x100"
+      - series: 'builder_runs_stage_duration_seconds_bucket{job="builder",instance="a",stage="verdict",le="+Inf"}'
+        values: "0+10x100"
+      - series: 'builder_runs_stage_duration_seconds_bucket{job="other",instance="b",stage="verdict",le="900"}'
+        values: "0+1000x100"
+      - series: 'builder_runs_stage_duration_seconds_bucket{job="other",instance="b",stage="verdict",le="1800"}'
+        values: "0+1000x100"
+      - series: 'builder_runs_stage_duration_seconds_bucket{job="other",instance="b",stage="verdict",le="+Inf"}'
+        values: "0+1000x100"
+      - series: 'builder_origin_stale_seconds{job="builder",instance="a",project="demo",step="protected"}'
+        values: "120x100"
+      - series: 'builder_origin_stale_seconds{job="other",instance="b",project="demo",step="protected"}'
+        values: "0x100"
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: BuilderSlowVerdicts
+        exp_alerts:
+          - exp_labels: {severity: info, job: builder}
+            exp_annotations: {summary: "p90 verdict latency is 1710 seconds"}
+      - eval_time: 90m
+        alertname: BuilderOriginStale
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder, project: demo}
+            exp_annotations: {summary: "project demo's mirror of its protected branches has been stale for 2m 0s"}
+
+  # each installation is under the limit, the two together are over it: neither is told. A quantile of two
+  # lies between theirs and lost runs have no limit above 0, so only these two sums can do that.
+  - name: two installations under the limit that are over it only together
+    interval: 1m
+    input_series:
+      - series: 'builder_sandbox_failures_total{job="builder",instance="a",class="image"}'
+        values: "0x5 2x10"
+      - series: 'builder_sandbox_failures_total{job="other",instance="b",class="image"}'
+        values: "0x5 2x10"
+      - series: 'builder_origin_fetches_total{job="builder",instance="a",step="protected",outcome="failed"}'
+        values: "0x5 4x10"
+      - series: 'builder_origin_fetches_total{job="other",instance="b",step="protected",outcome="failed"}'
+        values: "0x5 4x10"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BuilderRunsErrored
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BuilderOriginFetchesFailing
         exp_alerts: []

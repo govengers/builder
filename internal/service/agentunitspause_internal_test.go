@@ -251,10 +251,12 @@ func TestAnOvertakenOfferIsAskedAgain(t *testing.T) {
 
 	dispatch.assign()
 
-	require.Eventually(t, func() bool { return len(calls) == 2 }, 10*time.Second, 10*time.Millisecond)
-	dispatch.mutex.Lock()
-	defer dispatch.mutex.Unlock()
-	require.Empty(t, dispatch.offered)
+	// The second call holds the slot until it returns, after it was counted.
+	require.Eventually(t, func() bool {
+		dispatch.mutex.Lock()
+		defer dispatch.mutex.Unlock()
+		return len(calls) == 2 && len(dispatch.offered) == 0
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
 // A stale whose write lands after a resume sends the run's next fence itself: the resume read the

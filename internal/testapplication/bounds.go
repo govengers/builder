@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -57,6 +58,8 @@ type tracer interface {
 type boundWatch struct {
 	tracer
 
+	before atomic.Pointer[func(ctx context.Context, sql string)]
+
 	mutex sync.Mutex
 	found map[string]bool
 	used  map[string]bool // the entries of callers that let a statement through
@@ -68,6 +71,9 @@ func newBoundWatch(traced tracer) *boundWatch {
 
 func (w *boundWatch) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	w.check(ctx, data.SQL)
+	if before := w.before.Load(); before != nil {
+		(*before)(ctx, data.SQL)
+	}
 	return w.tracer.TraceQueryStart(ctx, connection, data)
 }
 
@@ -233,6 +239,13 @@ func watchedPool(t *testing.T, pool *pgxpool.Pool) (*pgxpool.Pool, *boundWatch) 
 	require.NoError(t, err)
 	t.Cleanup(watched.Close)
 	return watched, bounds
+}
+
+// BeforeStatement calls hook with every statement of the application's pool, on its sender's
+// goroutine, before the statement is sent, with the context it is sent with: a test holds one there
+// to move the record meanwhile.
+func (a *Application) BeforeStatement(hook func(ctx context.Context, sql string)) {
+	a.bounds.before.Store(&hook)
 }
 
 // Bounded is the context a test's hook gives the server where the server calls the hook: it runs

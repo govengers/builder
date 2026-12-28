@@ -263,7 +263,7 @@ func startOnOneLink(t *testing.T) (*installation, *databaseLink, heldCommand) {
 // process writes on its report session only its own row is left out.
 func TestTakeoverRecordFollowsTheCommits(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t)
+	database := maintained.Database(t)
 	startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead"}).stop(t)
 	recordWrites(t, database)
 	const name = "builder:test:own"

@@ -241,7 +241,7 @@ func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 // the list only from the record (B175).
 func TestTakeoverKeepsAKeyBoundToItsProjects(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	next := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	admin := leader.client(t, adminKey)
@@ -340,7 +340,7 @@ func (w heldWrites) release(t *testing.T, raised int64, fault time.Time) {
 // with no copied-until and no other server's report. It finds nothing missing and is complete.
 func TestTakeoverByTheFirstServerWithStandbysIsComplete(t *testing.T) {
 	t.Parallel()
-	database, data := postgres.Database(t)+replicating, t.TempDir()
+	database, data := maintained.Database(t)+replicating, t.TempDir()
 	alone := startWith(t, launch{database: database, data: data, until: "startup.lead"})
 	alone.stop(t)
 
