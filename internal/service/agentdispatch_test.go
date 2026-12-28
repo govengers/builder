@@ -549,8 +549,14 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
+	failed := make(chan struct{})
+	var once sync.Once
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
+		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration {
+			once.Do(func() { close(failed) }) // asked only after a failed attempt
+			return 100 * time.Millisecond
+		}},
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
@@ -574,8 +580,7 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	require.NoError(t, err)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	require.Eventually(t, func() bool { return application.Execution.Dispatcher.VerdictPending(delivered) },
-		testapplication.AwaitDeadline, 5*time.Millisecond, "the pause has the verdict")
+	testapplication.Receive(t, failed, testapplication.AwaitDeadline, "the verdict's first attempt fails on the pause")
 
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
