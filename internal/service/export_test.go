@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +49,19 @@ func (d *Dispatcher) OffersInFlight() int {
 	agents.mutex.Lock()
 	defer agents.mutex.Unlock()
 	return len(agents.offering)
+}
+
+// WelcomeAwaitsWrites says whether a hello of this dispatcher's agents waits for the assignments
+// in flight. The wait leaves no other trace than its goroutine.
+func (d *Dispatcher) WelcomeAwaitsWrites() bool {
+	stacks := make([]byte, 1<<20)
+	for {
+		if written := runtime.Stack(stacks, true); written < len(stacks) {
+			waiting := fmt.Sprintf("(*AgentDispatch).awaitAssignments(%p", d.agents.(*AgentDispatch)) //nolint:forcetypeassert // the dispatcher on agents
+			return strings.Contains(string(stacks[:written]), waiting)
+		}
+		stacks = make([]byte, 2*len(stacks))
+	}
 }
 
 // Lists says whether a listing of the owed logs runs or was asked for.
