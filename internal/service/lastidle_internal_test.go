@@ -178,6 +178,25 @@ func TestALookReadsOnceAndUsesWhatItReadOnce(t *testing.T) {
 	require.Equal(t, 1, reads, "nothing that goes last waits")
 }
 
+// A tick between an agent's report and the offer that follows it gives out no ordinary run, and no
+// run that goes last past a waiting one: the free slot is the ordinary dispatch's, which offers the
+// units first (B123, B174).
+func TestATickGivesOutNoOrdinaryRun(t *testing.T) {
+	t.Parallel()
+	setup := lookingDispatch(t, func(context.Context) ([]string, error) { return nil, nil })
+	dispatch := setup.dispatch
+	ordinary := waitingFor("q", false)
+	dispatch.queue.add(ordinary)
+
+	dispatch.lookLast(t.Context())
+
+	require.Empty(t, dispatch.writing)
+	require.Len(t, dispatch.queue.waiting, 2)
+	for _, agent := range dispatch.agents {
+		require.Equal(t, 1, agent.freeSlots())
+	}
+}
+
 // A look that fails, panics or was read in a leading period before gives out nothing that goes last.
 func TestALookThatDoesNotCountGivesOutNothing(t *testing.T) {
 	t.Parallel()

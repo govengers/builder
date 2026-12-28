@@ -902,18 +902,12 @@ func (s *RunService) stillIdle(takes func(project string) bool) func(ctx context
 		if !moved.Last || takes == nil {
 			return nil
 		}
-		return s.Idle(ctx, takes)
+		blocking, err := s.BlockingProjects(ctx)
+		if err == nil && slices.ContainsFunc(blocking, takes) {
+			err = model.ErrBlocked
+		}
+		return err
 	}
-}
-
-// Idle answers model.ErrBlocked while work of a project takes accepts is on its way, which work
-// that goes last waits for (B174); in ctx's transaction, if it carries one.
-func (s *RunService) Idle(ctx context.Context, takes func(project string) bool) error {
-	blocking, err := s.BlockingProjects(ctx)
-	if err == nil && slices.ContainsFunc(blocking, takes) {
-		err = model.ErrBlocked
-	}
-	return err
 }
 
 // BlockingProjects answers the projects with work on its way (B174).

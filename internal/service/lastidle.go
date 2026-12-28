@@ -95,8 +95,8 @@ func (d *AgentDispatch) lastWaits() bool {
 }
 
 // lookLast reads the record while work that goes last waits and walks the queue with what it read,
-// which gives that work out where nothing is on its way. The walk has the look only while it is
-// fresh and of the leading period that serves.
+// which gives that work out, and no other, where nothing is on its way. A read that turned old or
+// is of a leading period before walks nothing.
 func (d *AgentDispatch) lookLast(ctx context.Context) {
 	var err error
 	defer reportLook(d.emitter, &err)
@@ -115,10 +115,11 @@ func (d *AgentDispatch) lookLast(ctx context.Context) {
 	}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if found.fresh() && d.owns(period) {
-		d.idle = found
-		defer func() { d.idle = nil }()
+	if !found.fresh() || !d.owns(period) {
+		return
 	}
+	d.idle = found
+	defer func() { d.idle = nil }()
 	d.assignWaiting()
 }
 
@@ -128,8 +129,8 @@ func (d *AgentDispatch) mayTakeLast(agent *dispatchedAgent) bool {
 	return d.idle.lets(agent.takesProject)
 }
 
-// yieldingByProject counts, of executingByProject, the runs that go last, the units a call holds
-// slots for included; the caller holds the mutex.
+// yieldingByProject counts, of executingByProject, the runs that go last; the caller holds the
+// mutex.
 func (d *AgentDispatch) yieldingByProject() map[uuid.UUID]int {
 	yielding := map[uuid.UUID]int{}
 	for _, held := range d.running {

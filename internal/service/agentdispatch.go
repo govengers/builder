@@ -1107,6 +1107,12 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		if !found {
 			break
 		}
+		if d.idle != nil && !next.yields {
+			// The walk of a look gives out no ordinary run: the free slot may be one assign() is
+			// about to offer the units first (B123, B174).
+			d.queue.add(next)
+			break
+		}
 		agent := chosen[next.run]
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
