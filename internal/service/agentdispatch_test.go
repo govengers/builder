@@ -260,6 +260,10 @@ func answerAcrossACommit(t *testing.T) (answer []byte, run uuid.UUID, err error)
 		answer, err = again.Next(time.Millisecond) //nolint:forbidigo // the pace of a loop; a server that does not wait answers now, without the run
 		answered = !errors.Is(err, testapplication.ErrNoFrame)
 	}
+	if !answered {
+		// Far below the server's bound of the wait, so a welcome that waits is still waiting after it.
+		time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a welcome that gives up the wait early answers now, and nothing says it did not
+	}
 	require.NoError(t, locking.Rollback(t.Context()))
 	if !answered {
 		answer, err = again.Next(testapplication.AwaitDeadline)
