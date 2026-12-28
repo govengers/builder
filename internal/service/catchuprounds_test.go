@@ -59,6 +59,42 @@ func TestTheBaseCommitsOfAcceptedPushesAreWrittenBeforeAReplay(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// A push that landed and was never taken leaves the run's ref outside refs/accepted, and the record
+// may no longer have the push to replay. The catch-up takes what the ref names if it is the run's
+// commit, and drops it if it is another.
+func TestAPushLandedAndNotTakenIsTakenOrDropped(t *testing.T) {
+	t.Parallel()
+	for name, ofTheRun := range map[string]bool{"of the run's commit": true, "of another commit": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kept, first, run := twoDependent(t)
+			remote := kept.application.Execution.Remote
+			path := remote.Path(kept.project)
+			landed := first.Commit
+			if ofTheRun {
+				landed = run.Commit
+			}
+			kept.caller.Git("-C", path, "update-ref", "refs/runs/"+run.ID.String(), landed)
+			kept.caller.Git("-C", path, "update-ref", "-d", "refs/accepted/"+run.ID.String())
+			caughtUp := kept.catchUpWith(t, &tableRecord{RunRepository: kept.record, hidden: run.ID})
+
+			require.NoError(t, caughtUp.Lead(t.Context()))
+
+			require.True(t, caughtUp.Assignable(run.ID, uuid.Nil))
+			refs, err := remote.PushedRefs(t.Context(), kept.project, run.ID)
+			require.NoError(t, err)
+			require.Empty(t, refs.Pushed)
+			listed, err := remote.RunCommits(t.Context(), kept.project)
+			require.NoError(t, err)
+			if ofTheRun {
+				require.Equal(t, run.Commit, refs.Accepted)
+			} else {
+				require.Equal(t, run.Commit, listed[run.ID].Pinned.Commit, "the record's commit, found among the objects")
+			}
+		})
+	}
+}
+
 // A replay that fails on this machine proves nothing: the run stays and the next try takes it.
 func TestAReplayThatFailsForWantOfNothingEndsNoRun(t *testing.T) {
 	t.Parallel()
