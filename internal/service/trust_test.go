@@ -610,6 +610,10 @@ func TestTheDefaultBranchesAreWalkedFirstOverAllProjects(t *testing.T) {
 	// The reconciles go on beside the walks: the other three queue behind the first.
 	require.Eventually(t, func() bool { return trust.QueuedWalks() == 3 }, testapplication.AwaitDeadline, time.Millisecond, "every branch is queued")
 	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // a walk beside the held one would start now, which nothing else says
+	graph.mutex.Lock()
+	beside := len(graph.walked)
+	graph.mutex.Unlock()
+	require.Equal(t, 1, beside, "no walk runs beside the held one")
 	close(graph.gate)
 
 	require.Eventually(t, func() bool {
