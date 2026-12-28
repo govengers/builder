@@ -112,7 +112,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
 	})
 	require.NoError(t, err)
-	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{})}
+	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), holding: make(chan struct{})}
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
 		Repositories: store, Fence: fence{generation: created.OriginGeneration}, Locks: locks,
 		Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
@@ -123,7 +123,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	publication.Project, publication.OriginGeneration = created.ID, created.OriginGeneration
 	published := make(chan error, 1)
 	go func() { _, err := publisher.Publish(t.Context(), publication); published <- err }()
-	time.Sleep(50 * time.Millisecond) //nolint:forbidigo // room to reach the wait; a later one passes too
+	testapplication.Receive(t, store.holding, testapplication.AwaitDeadline, "the publication waits for its hold")
 
 	moved, err := projects.Update(ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 	require.NoError(t, err)
@@ -489,13 +489,13 @@ func TestTheRowIsNotLockedAcrossTheReset(t *testing.T) {
 func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T) {
 	t.Parallel()
 	fixture := newOriginFixture(t, &mirrorResets{}, nil)
-	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{})}
+	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), holding: make(chan struct{})}
 	published := make(chan error, 1)
 	go func() { // it reads the row before the change, then waits for its hold
 		_, err := newFencedPublisher(t, fixture, store).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
 		published <- err
 	}()
-	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room to reach the wait; a later one passes too
+	testapplication.Receive(t, store.holding, testapplication.AwaitDeadline, "the publication waits for its hold")
 	engine, err := fixture.pool.Begin(t.Context())
 	require.NoError(t, err)
 
@@ -571,7 +571,7 @@ func TestAPublicationsLockingReadEndsWithTheFetchsContext(t *testing.T) {
 
 func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing.T) {
 	t.Parallel()
-	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.RowLockTimeout = 300 * time.Millisecond })
+	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.RowLockTimeout = time.Second })
 	batch, err := fixture.pool.Begin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = batch.Rollback(context.WithoutCancel(t.Context())) }()
@@ -584,7 +584,9 @@ func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing
 		_, err := fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 		other <- err
 	}()
-	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room to reach the wait; a later one passes too
+	require.Eventually(t, func() bool { return fixture.locks.Held(fixture.created.ID) }, testapplication.AwaitDeadline, time.Millisecond,
+		"the other change holds the project's lock")
+	require.Empty(t, other, "and still waits for the row")
 
 	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}}) // its second call asks for the lock
 

@@ -200,6 +200,29 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 			return func() { rename(table+"_gone", table) }
 		}
 	}
+	// counted refuses each read of the table and counts it (a sequence's number stays taken when
+	// its statement fails), and gives the table back only after the third: the writer keeps trying
+	// for as long as the read is refused, which its events say no more of after the first failure.
+	counted := func(table string) func() func() {
+		execute := func(statements ...string) {
+			for _, statement := range statements {
+				_, err := application.Pool.Exec(t.Context(), statement)
+				require.NoError(t, err)
+			}
+		}
+		return func() func() {
+			execute("ALTER TABLE "+table+" RENAME TO "+table+"_gone", "CREATE SEQUENCE looks",
+				"CREATE VIEW "+table+" AS SELECT * FROM "+table+"_gone WHERE 1 / (nextval('looks') * 0) = 1")
+			return func() {
+				require.Eventually(t, func() bool {
+					var looks int
+					err := application.Pool.QueryRow(t.Context(), "SELECT last_value FROM looks WHERE is_called").Scan(&looks)
+					return err == nil && looks >= 3
+				}, testapplication.AwaitDeadline, 5*time.Millisecond, "the writer gave up on %s while it could not be read", table)
+				execute("DROP VIEW "+table, "DROP SEQUENCE looks", "ALTER TABLE "+table+"_gone RENAME TO "+table)
+			}
+		}
+	}
 	build := application.Execution.Logs.Path(setup.build.Assignment)
 	cases := []struct {
 		name string
@@ -212,7 +235,7 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		{name: "the owed logs", refuse: hidden("run_unit_logs")},
 		{name: "the runs", refuse: hidden("runs")},
 		{name: "the assignments", refuse: hidden("assignments")},
-		{name: "the units", refuse: hidden("run_units")},
+		{name: "the units", refuse: counted("run_units")},
 		{name: "the lines written", refuse: hidden("run_unit_lines")},
 	}
 	for _, refused := range cases {
@@ -222,8 +245,12 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		}
 		before := sizes()
 		restore := refused.refuse()
+		met := refusals(application.Events)
 		logs, _, stop := setup.watching(t, runlog.Options{})
-		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the first look and the ladder's first rung meet the refusal
+		// A writer says a failure at its end, and then not again for a while: the first look's is the
+		// one there is to wait for.
+		require.Eventually(t, func() bool { return refusals(application.Events) > met }, testapplication.AwaitDeadline, 5*time.Millisecond,
+			"%s: no look met the refusal", refused.name)
 		during := sizes()
 		restore()
 		require.True(t, setup.owed(t), "%s: settled while it could not be read", refused.name)
@@ -236,6 +263,16 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, string(expected), string(log), refused.name)
 	}
+}
+
+// refusals counts the looks at owed logs, and at one log, that failed.
+func refusals(events *testapplication.Events) (failed int) {
+	for _, event := range events.Matching("outcome", "failure") {
+		if event["name"] == "run.unit_log" || event["name"] == "run.unit_log_list" {
+			failed++
+		}
+	}
+	return failed
 }
 
 // A run that ended while the record still holds its build assigned, as a server that no longer

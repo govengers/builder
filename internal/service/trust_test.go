@@ -606,8 +606,9 @@ func TestTheDefaultBranchesAreWalkedFirstOverAllProjects(t *testing.T) {
 	require.NoError(t, err)
 	fixture := &trustFixture{trust: trust}
 	fixture.run(t)
-	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "the first walk") // the others queue behind it
-	time.Sleep(50 * time.Millisecond)                                                          //nolint:forbidigo // room for both reconciles; a later one passes too
+	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "the first walk")
+	// The reconciles go on beside the walks: the other three queue behind the first.
+	require.Eventually(t, func() bool { return trust.QueuedWalks() == 3 }, testapplication.AwaitDeadline, time.Millisecond, "every branch is queued")
 	close(graph.gate)
 
 	require.Eventually(t, func() bool {

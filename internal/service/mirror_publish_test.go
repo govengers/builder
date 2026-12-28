@@ -37,6 +37,7 @@ type mirrorStore struct {
 	dropped      bool    // the pack is a refetch's whose every object the repository holds
 	failPublish  []error // per transaction, in order
 	holdUntil    chan struct{}
+	holding      chan struct{} // closed once a hold waits for holdUntil, when set
 	importing    chan struct{} // closed at the import, when set
 }
 
@@ -55,6 +56,9 @@ func (s *mirrorStore) recorded() []string {
 
 func (s *mirrorStore) Hold(ctx context.Context, _ uuid.UUID, _ model.HoldKind) (context.Context, func(), error) {
 	if s.holdUntil != nil {
+		if s.holding != nil {
+			close(s.holding)
+		}
 		select {
 		case <-s.holdUntil:
 		case <-ctx.Done():
