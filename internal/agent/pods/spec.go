@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -180,7 +181,7 @@ func sandboxOf(spec containers.ContainerSpec, image string, mounts []corev1.Volu
 func resourcesOf(spec containers.ContainerSpec, cpuRequest float64) corev1.ResourceRequirements {
 	memory := *resource.NewQuantity(spec.Memory, resource.BinarySI)
 	processors := func(count float64) resource.Quantity {
-		return *resource.NewMilliQuantity(int64(count*1000), resource.DecimalSI)
+		return *resource.NewMilliQuantity(int64(math.Round(count*1000)), resource.DecimalSI) // 1.001*1000 is under 1001
 	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
