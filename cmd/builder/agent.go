@@ -137,6 +137,11 @@ func (s *agentSettings) checkBounds() error {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
 			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
 	}
+	if s.runtime == model.RuntimeKubernetes {
+		if err := s.cluster.parseCPURequest(s.sandboxCPUs); err != nil {
+			return err
+		}
+	}
 	const maximum = 1 << 20
 	if s.diskLowGibibytes < 0 || s.diskLowGibibytes > maximum || s.cacheMaximumGibibytes < 0 || s.cacheMaximumGibibytes > maximum {
 		return errors.New("DISK_LOW_GIBIBYTES and CACHE_TOTAL_MAXIMUM_GIBIBYTES must be 0 to 1048576")

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +46,9 @@ type clusterSettings struct {
 	// pullSecret and priorityClass are the sandboxes' pods', "" for none.
 	pullSecret    string
 	priorityClass string
+	// cpuRequest is how many processors every sandbox's pod requests, read from cpuRequestText.
+	cpuRequest     float64
+	cpuRequestText string
 	// The login of the digest lookups, the three of them or none.
 	registry         string
 	registryUser     string
@@ -60,6 +64,7 @@ func (c *clusterSettings) settings() []config.Value {
 		config.String("AGENT_POD_UID").NotEmpty().Into(&c.podUID),
 		config.String("SANDBOX_PULL_SECRET").Default("").Into(&c.pullSecret),
 		config.String("SANDBOX_PRIORITY_CLASS").Default("").Into(&c.priorityClass),
+		config.String("SANDBOX_CPU_REQUEST").Default("0.1").Into(&c.cpuRequestText),
 		config.String("REGISTRY").Default("").Into(&c.registry),
 		config.String("REGISTRY_USER").Default("").Into(&c.registryUser),
 		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&c.registryPassword),
@@ -91,6 +96,20 @@ func (s *agentSettings) checkRuntimeSettings() error {
 	if (cluster.registry == "") != (cluster.registryUser == "") || (cluster.registry == "") != (cluster.registryPassword == "") {
 		return errors.New("REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD are set together or not at all")
 	}
+	return nil
+}
+
+// leastCPURequest is a thousandth of a processor, the least a cluster counts.
+const leastCPURequest = 0.001
+
+// parseCPURequest reads SANDBOX_CPU_REQUEST: a number of processors from leastCPURequest to
+// sandboxCPUs, which is the sandboxes' limit.
+func (c *clusterSettings) parseCPURequest(sandboxCPUs int) error {
+	request, err := strconv.ParseFloat(c.cpuRequestText, 64)
+	if err != nil || !(request >= leastCPURequest && request <= float64(sandboxCPUs)) { // refuses NaN too
+		return fmt.Errorf("SANDBOX_CPU_REQUEST is %q, not a number from %g to SANDBOX_CPUS (%d)", c.cpuRequestText, leastCPURequest, sandboxCPUs)
+	}
+	c.cpuRequest = request
 	return nil
 }
 
@@ -192,14 +211,23 @@ func kubernetesRuntime(values *agentSettings, place clusterPlace, registry prome
 	return sandboxRuntime{
 		evidence: execute.RunnersWord{},
 		client: func(instance string) (containers.Runtime, error) {
-			return pods.New(&pods.Options{
-				Client: place.client, Namespace: place.namespace, Node: cluster.node, Instance: instance,
-				Volumes:     []pods.AgentVolume{{MountedAt: values.dataDirectory, Claim: cluster.claim}},
-				Nameservers: place.nameservers,
-				Owner:       cluster.owner(),
-				PullSecret:  cluster.pullSecret, PriorityClass: cluster.priorityClass, Logins: logins,
-				Registerer: registry, MetricsNamespace: "builder", Emitter: emitter,
-			})
+			options := sandboxPodOptions(values, place, instance)
+			options.Logins, options.Registerer, options.Emitter = logins, registry, emitter
+			return pods.New(options)
 		},
+	}
+}
+
+// sandboxPodOptions are what the settings and the agent's place say of an instance's sandboxes.
+func sandboxPodOptions(values *agentSettings, place clusterPlace, instance string) *pods.Options {
+	cluster := values.cluster
+	return &pods.Options{
+		Client: place.client, Namespace: place.namespace, Node: cluster.node, Instance: instance,
+		Volumes:     []pods.AgentVolume{{MountedAt: values.dataDirectory, Claim: cluster.claim}},
+		Nameservers: place.nameservers,
+		Owner:       cluster.owner(),
+		CPURequest:  cluster.cpuRequest,
+		PullSecret:  cluster.pullSecret, PriorityClass: cluster.priorityClass,
+		MetricsNamespace: "builder",
 	}
 }

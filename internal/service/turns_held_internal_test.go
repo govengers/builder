@@ -21,7 +21,7 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 	anyRun := func(*waitingRun) bool { return true }
 
 	for name, table := range map[string]struct {
-		reddened []time.Time
+		reddened []time.Duration // how long before the subtest each red end was
 		running  map[uuid.UUID]int
 		waiting  []waitingRun
 		ended    bool // the split run ended after the red
@@ -29,19 +29,19 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 		next     uuid.UUID
 	}{
 		"not red, the oldest":    {waiting: []waitingRun{part, other}, next: part.run},
-		"red, behind a younger":  {reddened: []time.Time{time.Now()}, waiting: []waitingRun{part, other}, next: other.run},
-		"red and alone, at once": {reddened: []time.Time{time.Now()}, waiting: []waitingRun{part}, next: part.run},
+		"red, behind a younger":  {reddened: []time.Duration{0}, waiting: []waitingRun{part, other}, next: other.run},
+		"red and alone, at once": {reddened: []time.Duration{0}, waiting: []waitingRun{part}, next: part.run},
 		"behind a project that executes more": {
-			reddened: []time.Time{time.Now()}, running: map[uuid.UUID]int{theirs: 3}, waiting: []waitingRun{part, other}, next: other.run,
+			reddened: []time.Duration{0}, running: map[uuid.UUID]int{theirs: 3}, waiting: []waitingRun{part, other}, next: other.run,
 		},
-		"added after the red":           {reddened: []time.Time{time.Now()}, later: []waitingRun{part, other}, next: other.run},
-		"its split run ended":           {reddened: []time.Time{time.Now()}, ended: true, later: []waitingRun{part, other}, next: part.run},
-		"its age again after the bound": {reddened: []time.Time{time.Now().Add(-redPartHold)}, waiting: []waitingRun{part, other}, next: part.run},
+		"added after the red":           {reddened: []time.Duration{0}, later: []waitingRun{part, other}, next: other.run},
+		"its split run ended":           {reddened: []time.Duration{0}, ended: true, later: []waitingRun{part, other}, next: part.run},
+		"its age again after the bound": {reddened: []time.Duration{redPartHold}, waiting: []waitingRun{part, other}, next: part.run},
 		"the first red end counts": {
-			reddened: []time.Time{time.Now(), time.Now().Add(-redPartHold)}, waiting: []waitingRun{part, other}, next: part.run,
+			reddened: []time.Duration{0, redPartHold}, waiting: []waitingRun{part, other}, next: part.run,
 		},
 		"a later red end does not count": {
-			reddened: []time.Time{time.Now().Add(-redPartHold), time.Now()}, waiting: []waitingRun{part, other}, next: part.run,
+			reddened: []time.Duration{redPartHold, 0}, waiting: []waitingRun{part, other}, next: part.run,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -50,8 +50,8 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 			for _, waiting := range table.waiting {
 				queue.add(waiting)
 			}
-			for _, at := range table.reddened {
-				queue.reddened(split, at)
+			for _, ago := range table.reddened {
+				queue.reddened(split, time.Now().Add(-ago))
 			}
 			if table.ended {
 				queue.remove(split)
