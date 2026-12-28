@@ -194,10 +194,14 @@ part-service-built binary="/opt/builder/inputs/build/sandbox/service.test":
     {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- env GOGC=200 hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json -test.parallel={{service_parallel}}
     "{{just_executable()}}" test-budget sandbox/service.json
 
-# Every other package's unit tests
+# Every other package's unit tests. `go test` starts the test binaries in the order of its arguments, so the
+# packages whose tests take the longest come first, the longest first: the part ends with its last package, and
+# one that starts late ends late. The list after them names these again, which `go test` takes once
+slow_packages := "./internal/leadership ./internal/client/git ./internal/push ./internal/units ./internal/repository"
+
 part-unit:
     mkdir -p sandbox
-    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race $(go list ./... | grep -v -x "$(go list ./internal/service)")
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race {{slow_packages}} $(go list ./... | grep -v -x "$(go list ./internal/service)")
     "{{just_executable()}}" test-budget sandbox/unit.json
 
 part-takeover: test-takeover

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"flag"
 	"net"
 	"runtime"
 	"strings"
@@ -30,7 +31,19 @@ import (
 
 var postgres = testdatabase.NewServer()
 
+// waitingTests is how many of the package's tests run at once unless -parallel says otherwise. They wait for
+// the leadership's own bounds far more than they compute: with one per CPU the package takes over twice as long.
+const waitingTests = "32"
+
 func TestMain(m *testing.M) {
+	flag.Parse()
+	asked := false
+	flag.Visit(func(given *flag.Flag) { asked = asked || given.Name == "test.parallel" })
+	if !asked {
+		if err := flag.Set("test.parallel", waitingTests); err != nil {
+			panic(err)
+		}
+	}
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 
