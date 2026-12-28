@@ -25,9 +25,46 @@ import (
 
 // moveCommit holds back or loses the answer of the first commit of a move off an agent.
 type moveCommit struct {
-	answer func(net.Conn) error
-	hit    atomic.Bool
+	answer      func(net.Conn) error
+	hit, seen   atomic.Bool
+	application atomic.Pointer[testapplication.Application]
+	before      atomic.Int64 // the reads of the queued run before the move's commit
 }
+
+// watch has the commit's answer know the reads of a queued run that application's dispatcher makes.
+func (m *moveCommit) watch(application *testapplication.Application) {
+	m.application.Store(application)
+}
+
+func (m *moveCommit) queuedReads() (reads int64) {
+	application := m.application.Load()
+	if application == nil {
+		return 0
+	}
+	for _, event := range application.Events.Matching("run.state", string(model.RunStateQueued)) {
+		if event["name"] == "run.change" {
+			reads++
+		}
+	}
+	return reads
+}
+
+// awaitChange holds the commit's answer until the dispatcher has read the change the commit made
+// and done with it, while it still holds the run. It gives up well within the write's bound, and
+// the test sees that in seen.
+func (m *moveCommit) awaitChange() {
+	application := m.application.Load()
+	for deadline := time.Now().Add(changeAwait); time.Now().Before(deadline); {
+		if m.queuedReads() > m.before.Load() && application.Execution.Dispatcher.ChangesHandled() {
+			m.seen.Store(true)
+			return
+		}
+		time.Sleep(time.Millisecond) //nolint:forbidigo // the pace of a loop
+	}
+}
+
+// changeAwait is below the bound of one write of the record, which the held answer is part of.
+const changeAwait = 4 * time.Second
 
 func (m *moveCommit) wrap(dial pgconn.DialFunc) pgconn.DialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -52,6 +89,7 @@ func (c *moveConnection) Write(data []byte) (int, error) {
 	case c.moving.Load() && bytes.Contains(data, []byte("commit")):
 		c.moving.Store(false)
 		c.committing.Store(true)
+		c.commit.before.Store(c.commit.queuedReads())
 	}
 	return c.Conn.Write(data)
 }
@@ -59,6 +97,7 @@ func (c *moveConnection) Write(data []byte) (int, error) {
 func (c *moveConnection) Read(data []byte) (int, error) {
 	read, err := c.Conn.Read(data)
 	if err == nil && c.committing.CompareAndSwap(true, false) && c.commit.hit.CompareAndSwap(false, true) {
+		c.commit.awaitChange()
 		if failed := c.commit.answer(c.Conn); failed != nil {
 			return 0, failed
 		}
@@ -70,11 +109,9 @@ func TestAMovedRunIsOfferedAgainWhateverBecomesOfTheCommitsAnswer(t *testing.T) 
 	t.Parallel()
 	for name, answer := range map[string]func(net.Conn) error{
 		"late": func(net.Conn) error {
-			time.Sleep(time.Second) //nolint:forbidigo // the change of the record is read meanwhile, which has no event
 			return nil
 		},
 		"lost": func(connection net.Conn) error {
-			time.Sleep(time.Second) //nolint:forbidigo // as above
 			_ = connection.Close()
 			return net.ErrClosed
 		},
@@ -86,6 +123,7 @@ func TestAMovedRunIsOfferedAgainWhateverBecomesOfTheCommitsAnswer(t *testing.T) 
 				URL: maintained.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
 				Execution: testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond }},
 			})
+			commit.watch(application)
 			first, second, assign := twoAgents(t, application)
 			second.Capacity(1, 1, 0)
 			first.Send(unprepared(assign, model.PreparationContainer, "it failed"))
@@ -93,6 +131,7 @@ func TestAMovedRunIsOfferedAgainWhateverBecomesOfTheCommitsAnswer(t *testing.T) 
 			second.Read(protocol.TypeAssign, &again)
 			require.Equal(t, assign.Assignment, again.Assignment)
 			require.True(t, commit.hit.Load(), "the answer was held")
+			require.True(t, commit.seen.Load(), "and the change was read while the run was still held")
 		})
 	}
 }
@@ -103,10 +142,7 @@ func TestAMovedRunsCutAnnouncementIsMadeAgain(t *testing.T) {
 	t.Parallel()
 	// the move's answer is late, so the change of the record finds the run still held and only the
 	// announcement offers it
-	commit := &moveCommit{answer: func(net.Conn) error {
-		time.Sleep(time.Second) //nolint:forbidigo // the change of the record is read meanwhile, which has no event
-		return nil
-	}}
+	commit := &moveCommit{answer: func(net.Conn) error { return nil }}
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: maintained.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
 		Execution: testapplication.ExecutionOptions{
@@ -134,6 +170,7 @@ CREATE TRIGGER linger BEFORE UPDATE ON runs FOR EACH ROW WHEN (OLD.* IS NOT DIST
 	holder := connect(t, application.Pool.Config().ConnString())
 	_, err = holder.Exec(t.Context(), "SELECT pg_advisory_lock($1)", lock)
 	require.NoError(t, err)
+	commit.watch(application)
 	first, second, assign := twoAgents(t, application)
 	second.Capacity(1, 1, 0)
 
@@ -152,4 +189,5 @@ CREATE TRIGGER linger BEFORE UPDATE ON runs FOR EACH ROW WHEN (OLD.* IS NOT DIST
 	var announced int
 	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT last_value FROM announcements").Scan(&announced))
 	require.Greater(t, announced, 1, "the first was cut")
+	require.True(t, commit.seen.Load(), "and the change was read while the run was still held")
 }

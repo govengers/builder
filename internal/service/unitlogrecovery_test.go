@@ -476,7 +476,11 @@ func TestAResynchronisationWritesTheLogsItFindsOwed(t *testing.T) {
 	_, err = application.Runs.Cancel(asAdmin(t, application), run)
 	require.NoError(t, err)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.unit_log", "run.id": run.String(), "outcome": "success"})
-	time.Sleep(time.Second) //nolint:forbidigo // no change of the run is left on its way to the dispatcher
+	// No change of the run is left on its way to the dispatcher: the feed delivers in the order of
+	// the commits, so a later run's change comes after all of them.
+	later := requestRef(t, application, commit)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": later.String()})
+	require.Eventually(t, application.Execution.Dispatcher.ChangesHandled, testapplication.AwaitDeadline, 5*time.Millisecond)
 	_, err = application.Pool.Exec(t.Context(), "INSERT INTO run_unit_logs (run_id) VALUES ($1)", run)
 	require.NoError(t, err)
 

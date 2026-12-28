@@ -222,8 +222,12 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		}
 		before := sizes()
 		restore := refused.refuse()
+		met := refusals(application.Events)
 		logs, _, stop := setup.watching(t, runlog.Options{})
-		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the first look and the ladder's first rung meet the refusal
+		// A writer says a failure at its end, and then not again for a while: the first look's is the
+		// one there is to wait for.
+		require.Eventually(t, func() bool { return refusals(application.Events) > met }, testapplication.AwaitDeadline, 5*time.Millisecond,
+			"%s: no look met the refusal", refused.name)
 		during := sizes()
 		restore()
 		require.True(t, setup.owed(t), "%s: settled while it could not be read", refused.name)
@@ -236,6 +240,16 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, string(expected), string(log), refused.name)
 	}
+}
+
+// refusals counts the looks at owed logs, and at one log, that failed.
+func refusals(events *testapplication.Events) (failed int) {
+	for _, event := range events.Matching("outcome", "failure") {
+		if event["name"] == "run.unit_log" || event["name"] == "run.unit_log_list" {
+			failed++
+		}
+	}
+	return failed
 }
 
 // A run that ended while the record still holds its build assigned, as a server that no longer

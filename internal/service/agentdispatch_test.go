@@ -574,7 +574,8 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	require.NoError(t, err)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // the verdict's first attempts fail on the pause
+	require.Eventually(t, func() bool { return application.Execution.Dispatcher.VerdictPending(delivered) },
+		testapplication.AwaitDeadline, 5*time.Millisecond, "the pause has the verdict")
 
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
