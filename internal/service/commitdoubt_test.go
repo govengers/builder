@@ -88,7 +88,7 @@ func leadingToDoubt(t *testing.T) *doubted {
 // unwelcomedToDoubt is leadingToDoubt before its agent's first connection.
 func unwelcomedToDoubt(t *testing.T) *doubted {
 	t.Helper()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	resumes := make(gate)
 	connections := &dialled{}
 	afterFunc, armed := deadlines()

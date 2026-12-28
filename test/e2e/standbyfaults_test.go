@@ -74,7 +74,7 @@ func TestTakeoverSparesTheLeadersMigration(t *testing.T) {
 // nobody meanwhile, and still takes over once it has been fast again for as long as it waits.
 func TestTakeoverAfterASlowPhaseOfTheDatabase(t *testing.T) {
 	t.Parallel()
-	database := postgres.Database(t) + replicating
+	database := maintained.Database(t) + replicating
 	link := newDatabaseLink(t, database)
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	standby := startWith(t, launch{database: link.url, data: t.TempDir(), until: "startup.listen", environment: standbys})
@@ -123,7 +123,7 @@ func TestTakeoverEndsTheSessionOfALeaderThatStandsStill(t *testing.T) {
 // so that it asks again and reaches whoever leads by then.
 func TestTakeoverLetsALogFollowerOfACutOffLeaderGo(t *testing.T) {
 	t.Parallel()
-	link := newDatabaseLink(t, postgres.Database(t)+replicating)
+	link := newDatabaseLink(t, maintained.Database(t)+replicating)
 	server := startWith(t, launch{database: link.url, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	admin := server.client(t, adminKey)
 	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{

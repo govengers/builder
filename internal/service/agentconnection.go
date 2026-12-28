@@ -345,8 +345,9 @@ func (d *AgentDispatch) nameHeldRuns(ctx context.Context, held []model.Assignmen
 
 // decideWelcome decides all a welcome tells under one hold of the mutex, so that no pause and no
 // other connection of the agent comes between: what it delivers, and the `settled` frames that go
-// with it. It takes nothing, and says so, of a read a pause overtook (B162), or once the connection
-// is no longer its agent's.
+// with it. It takes nothing, and says so, of a read a resume overtook, with standbys or without:
+// the record may have moved since, and the resume has read it anew. Nor of one not confirmed (B162),
+// or once the connection is no longer its agent's.
 func (d *AgentDispatch) decideWelcome(
 	agent *dispatchedAgent, before map[uuid.UUID]int64, hello model.AgentConnection, read heldRecord, actions helloActions,
 ) (welcome AgentWelcome, taken bool) {
@@ -358,7 +359,7 @@ func (d *AgentDispatch) decideWelcome(
 	}()
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.overtaken(read.period) || d.agents[agent.key] != agent {
+	if d.period != read.period || d.unled() || d.agents[agent.key] != agent {
 		return welcome, false
 	}
 	// in this order: welcomeSettled takes out of read.forgotten what waits for its log

@@ -240,7 +240,7 @@ func TestARunAssignedAgainForAMovedImageCountsForItsProject(t *testing.T) {
 func TestARunTakenFromTheRecordAtAStartCountsForItsProject(t *testing.T) {
 	t.Parallel()
 	options := testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
+		URL: maintained.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
 		Execution: testapplication.ExecutionOptions{OnAgents: true, DataDirectory: t.TempDir()},
 	}
 	before := testapplication.NewLeading(t, options)
@@ -263,7 +263,7 @@ func TestARunTakenFromTheRecordAtAStartCountsForItsProject(t *testing.T) {
 // The assignments a resume reads again count for their projects.
 func TestARunReadAgainAtAResumeCountsForItsProject(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{

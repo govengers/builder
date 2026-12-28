@@ -217,7 +217,7 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 
 func TestAnAssignmentInFlightAcrossAPauseHasEndedBeforeTheResumedLeaderReconciles(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	// Sessions of no server, which the drain leaves: test holds the run's row in a transaction,
 	// observer reads pg_stat_activity outside it (a transaction keeps its first snapshot of it).
 	test, observer := connect(t, url), connect(t, url)
@@ -303,7 +303,7 @@ func terminateLockSession(t *testing.T, connection *pgx.Conn, leader *leadership
 
 func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	_, err := observer.Exec(t.Context(), "LISTEN livewire") // the runs' changes, as livewire's triggers send them
 	require.NoError(t, err)
@@ -450,7 +450,7 @@ func TestAReadUnderWayWhenTheHoldBeginsHandsNothingOut(t *testing.T) {
 
 func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	test := connect(t, url)
 	// The commit of the move to running is held in the database. The client's attempt runs into
 	// its bound and its cancel request is lost, as on a network that dropped it, so the commit may
@@ -614,7 +614,7 @@ func requestPushed(t *testing.T, application *testapplication.Application) *api.
 // wait for the leader it is establishing (B66).
 func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	// What the record says at each confirmation: the dispatcher confirms after it read the record
@@ -647,7 +647,7 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 func TestAWaitingRunWhosePushLandedIsQueuedAtTheStart(t *testing.T) {
 	t.Parallel()
 	options := testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
+		URL: maintained.Database(t), Events: &testapplication.Events{}, Installation: uuid.New(),
 		Execution: testapplication.ExecutionOptions{AfterFunc: neverFires, DataDirectory: t.TempDir()},
 	}
 	first := testapplication.NewLeading(t, options)
@@ -678,7 +678,7 @@ func (r pausingAccept) Accept(ctx context.Context, project, run uuid.UUID, snaps
 
 func TestAClientPushThatMeetsAPauseWaitsForTheResume(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	var application *testapplication.Application
@@ -731,7 +731,7 @@ func errorOf(err error, output string) error {
 // the resume's drain settles it before anything reads it back.
 func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -767,7 +767,7 @@ func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 // A mutation of the API whose commit runs into its bound pauses the server too (B81).
 func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -814,7 +814,7 @@ func (b boundAtCommit) Deadline() (time.Time, bool) {
 // closes during its commit still commits (database.CommitContext), and the server keeps leading.
 func TestAMutationWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	var canceller commitCanceller
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -850,7 +850,7 @@ func TestAReadWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *testing.T)
 	t.Parallel()
 	var canceller commitCanceller
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
+		URL: maintained.Database(t), Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	application.Events.Await(t, "name", "facts.roll_up") // its day commits are not the read's (B118)
 	ctx, cancel := context.WithCancel(adminContext(t, application))
@@ -918,7 +918,7 @@ func TestAPausedDispatcherLooksNothingUpUntilItResumes(t *testing.T) {
 
 func TestTheEndOfALogWhoseVerdictCommittedBeforeAPauseWaitsForTheResume(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{URL: url, Events: &testapplication.Events{}, Wait: resumes.wait})
@@ -972,7 +972,7 @@ func TestAResumeWhoseAttemptEndedLeavesTheDispatcherPaused(t *testing.T) {
 // (database.NewFilterStore, B81).
 func TestAFilteredSubscribeWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Execution: testapplication.ExecutionOptions{Idle: true},
@@ -1011,7 +1011,7 @@ func heldCommitWaiters(ctx context.Context, connection *pgx.Conn) (int, error) {
 // is none.
 func TestTheHeldCommitsWaitersAreTheDatabasesOwn(t *testing.T) {
 	t.Parallel()
-	own, other := postgres.Database(t), postgres.Database(t)
+	own, other := maintained.Database(t), maintained.Database(t)
 	observer := connect(t, own)
 	wait(t, other, "pg_advisory_lock(4242)")
 	wait(t, own, "pg_advisory_lock(0, 4242)")
@@ -1095,7 +1095,7 @@ func awaitFilters(t *testing.T, observer *pgx.Conn, count int) {
 // ends; one dropped during the save's commit leaves the server leading (database.NewFilterStore).
 func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Execution: testapplication.ExecutionOptions{Idle: true},
@@ -1127,7 +1127,7 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 // the leader now (B82).
 func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -1156,7 +1156,7 @@ func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
 // good (B82).
 func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T) {
 	t.Parallel()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
@@ -1190,7 +1190,7 @@ func TestAResumeDispatchesOnlyAfterItsConfirmation(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{},
+		URL: maintained.Database(t), Events: &testapplication.Events{},
 		Wait: func(context.Context, int) error { return nil },
 		Execution: testapplication.ExecutionOptions{Confirm: func(context.Context) error {
 			if calls.Add(1) == 1 {

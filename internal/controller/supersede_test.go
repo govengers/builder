@@ -22,7 +22,7 @@ func TestAPushReplacedWhileItIsTakenLeavesItsRunCancelled(t *testing.T) {
 	var armed atomic.Bool
 	held, release := make(chan struct{}), make(chan struct{})
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, Execution: testapplication.ExecutionOptions{Idle: true},
+		URL: maintained.Database(t), Events: &testapplication.Events{}, Execution: testapplication.ExecutionOptions{Idle: true},
 		BeforeStatement: func(_ *pgx.Conn, statement string) {
 			// the older run's intake is held as it goes to queue its run
 			if strings.HasPrefix(statement, "-- name: LockRunLine") && armed.CompareAndSwap(true, false) {

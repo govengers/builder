@@ -21,6 +21,9 @@ import (
 
 var postgres = testdatabase.NewServer()
 
+// maintained gives the databases a leading test application starts on (testdatabase.Maintained).
+var maintained = testdatabase.Maintained(postgres)
+
 func TestMain(m *testing.M) {
 	gin.SetMode(gin.ReleaseMode) // the test applications' routers print no route table
 	goleak.VerifyTestMain(postgres.Main(m))

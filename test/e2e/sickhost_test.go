@@ -21,7 +21,7 @@ func TestARunLeavesAHostThatCannotCreateItsSandbox(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("NOT TESTED HERE: the agent's sandboxes run the runner, which is Linux only")
 	}
-	server := startWith(t, launch{database: postgres.Database(t), data: t.TempDir(), until: "startup.lead", without: []string{"EXECUTION"}})
+	server := startWith(t, launch{database: maintained.Database(t), data: t.TempDir(), until: "startup.lead", without: []string{"EXECUTION"}})
 	admin := server.client(t, adminKey)
 	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
 		recipe("check", 60, "sh", "-c", "echo ok"),

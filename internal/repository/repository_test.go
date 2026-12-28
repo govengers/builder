@@ -389,9 +389,8 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, open, 2001) // 500 a page
 	told := deadlines()
-	require.Len(t, told, 6, "one statement a page, and the first page's assignments")
-	require.Equal(t, told[0], told[1], "a page's assignments lie in its bound")
-	requireBoundedEach(t, started, told[1:])
+	require.Len(t, told, 5, "one connection a page: the first one's assignments are read with its runs, in its bound")
+	requireBoundedEach(t, started, told)
 }
 
 // Each page of the kept pushes gets the bound too, as those of the open runs do.

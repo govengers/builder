@@ -25,7 +25,7 @@ func TestAStartWithoutTheKeysOfTheStoredSecretsIsRefused(t *testing.T) {
 		other    = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
 		token    = "t0ken-of-the-private-origin"
 	)
-	database, data := postgres.Database(t), t.TempDir()
+	database, data := maintained.Database(t), t.TempDir()
 	server := startWith(t, launch{database: database, data: data, until: "startup.lead", environment: []string{"SEAL_KEYS=first:" + material}})
 	admin := server.client(t, adminKey)
 	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
@@ -86,7 +86,7 @@ func refusedStart(t *testing.T, options launch) ([]byte, error) {
 
 func TestAStopWhileTheStartReadsTheSealedSecretsIsNoFailedStart(t *testing.T) {
 	t.Parallel()
-	database, data := postgres.Database(t), t.TempDir()
+	database, data := maintained.Database(t), t.TempDir()
 	startWith(t, launch{database: database, data: data, until: "startup.lead"}).stop(t) // migrated
 	holder, err := pgx.Connect(t.Context(), database)
 	require.NoError(t, err)

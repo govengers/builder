@@ -50,7 +50,7 @@ func newHeldCommits(t *testing.T) *heldCommits {
 // newHeldCommitsWith is newHeldCommits with an execution of its own.
 func newHeldCommitsWith(t *testing.T, execution testapplication.ExecutionOptions) *heldCommits {
 	t.Helper()
-	url := postgres.Database(t)
+	url := maintained.Database(t)
 	held := &heldCommits{observer: connect(t, url), resumes: make(gate), held: make(chan *withholding, 1)}
 	held.application = testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: held.resumes.wait, WrapDial: withholdingConnections,

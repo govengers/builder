@@ -105,10 +105,14 @@ type AgentDispatch struct {
 	runningRuns func(ctx context.Context) ([]model.Run, error)
 	// readRun reads a run of the record, runningOf an agent's running runs, giveUpOn ends one (the
 	// RunService's ByID, RunningOfAgent and GiveUpOnAgent; a test's to drive).
-	readRun    func(ctx context.Context, id uuid.UUID) (*model.Run, error)
-	takeRun    func(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error)
-	runningOf  func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
-	endedSince func(ctx context.Context, since time.Time) ([]model.Run, error)
+	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
+	takeRun func(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error)
+	// moveRunOff queues a run again off its agent (RunService.MoveOffAgent).
+	moveRunOff func(ctx context.Context, id uuid.UUID, moved model.Moved, fence int64) (*model.Run, error)
+	// announceQueued announces a run moved back to the queue (RunService.AnnounceQueued).
+	announceQueued func(ctx context.Context, id uuid.UUID) error
+	runningOf      func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
+	endedSince     func(ctx context.Context, since time.Time) ([]model.Run, error)
 	// endedUnitsSince reads the builds' and units' assignments ended since a time.
 	endedUnitsSince func(ctx context.Context, since time.Time) ([]model.Assignment, error)
 	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
@@ -217,6 +221,10 @@ type dispatched struct {
 	project uuid.UUID
 	// yields is work of a run that goes last (B174).
 	yields bool
+	// prepares is set on a writing entry of a part that others need, session on every writing
+	// entry: the agent's it is written for.
+	prepares bool
+	session  uuid.UUID
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
 	// generation is that of the log of a holder set aside by a pause: its assignment, which says
@@ -300,7 +308,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		releases: make(chan agentReleased, releasesQueued),
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID, takeRun: options.RunService.Assign,
-		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
+		runningOf: options.RunService.RunningOfAgent, announceQueued: options.RunService.AnnounceQueued, moveRunOff: options.RunService.MoveOffAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		mender: options.Mender, logCopies: options.LogCopies, ledSince: time.Now(), claims: map[logClaimKey]claimState{}, reached: map[logClaimKey]int64{}, decided: map[logClaimKey]time.Time{},
 		finishOnAgent: options.RunService.FinishOnAgent,
 		finishUnit:    options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
@@ -339,7 +347,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, yields: offered.Last, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, moved: offered.Moved(), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, yields: offered.Last, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, prepares: offered.Files.Prepares, moved: offered.Moved(), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -792,10 +800,9 @@ func (d *AgentDispatch) resumeRuns(running []model.Run) {
 			continue
 		}
 		delete(d.settling, run.ID)
-		registered := d.registerRun(run, *run.AgentID)
-		d.queue.remove(run.ID)
-		if registered {
-			d.foundWriting(run) // its write delivers it, else deliverLacking does
+		if d.registerRun(run, *run.AgentID) {
+			d.queue.remove(run.ID) // else the record moved past the read: it may wait anew
+			d.foundWriting(run)    // its write delivers it, else deliverLacking does
 		}
 	}
 }
@@ -1115,7 +1122,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
-		d.writing[next.run] = dispatched{agent: agent.key, project: next.project, yields: next.yields}
+		d.writing[next.run] = next.writtenTo(agent)
 		d.inflight[agent.key]++
 		go d.write(d.leadingContext(), agent, next, d.period)
 		taken++
