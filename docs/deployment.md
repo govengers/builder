@@ -773,7 +773,10 @@ The cluster needs:
 - Every project's image named with its registry (`registry.example.com/team/image:tag`).
 
 Sizes and quota. A sandbox pod requests 0.1 CPU and its whole memory limit, so that it gives way to the
-cluster's services when processors are short and never makes a node evict somebody for memory. What bounds
+cluster's services when processors are short and never makes a node evict somebody for memory.
+`SANDBOX_CPU_REQUEST` raises the request, at most to `SANDBOX_CPUS`: a sandbox then gets a larger share
+of a full node's processors, and the node and a quota of requests hold that much for it, so that one that
+finds no room does not start. Leave it at 0.1 where nodes are small or full. What bounds
 an agent is `RUNS_AT_ONCE`, together with a quota of the namespace. Per agent the quota has to hold its own
 pod (limits 4 CPU and 4 GiB) and `RUNS_AT_ONCE` sandboxes (`SANDBOX_CPUS` and `SANDBOX_MEMORY_MEBIBYTES`
 each: with 8 CPUs, 16 GiB and 3 runs, 24 CPU and 48 GiB). A sandbox the quota or the node does not take
