@@ -1095,6 +1095,10 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		if run.yields && d.idle == nil || granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
 			return false
 		}
+		if d.idle != nil && !run.yields {
+			d.leaveToOrdinary(run, routes)
+			return false
+		}
 		agent, until := d.route(run, routes)
 		chosen[run.run] = agent
 		if agent == nil {
@@ -1105,12 +1109,6 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 	for d.anyTakes() {
 		next, found := d.queue.next(executing, routed)
 		if !found {
-			break
-		}
-		if d.idle != nil && !next.yields {
-			// The walk of a look gives out no ordinary run: the free slot may be one assign() is
-			// about to offer the units first (B123, B174).
-			d.queue.add(next)
 			break
 		}
 		agent := chosen[next.run]

@@ -98,6 +98,9 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 // nothing is on its way of a project the agent takes (B174). It only chooses between agents: a run
 // no agent takes for this is not unserved or stranded.
 func (d *AgentDispatch) takesRun(agent *dispatchedAgent, run *waitingRun) bool {
+	if d.idle != nil && d.idle.left[agent.key] {
+		return false
+	}
 	return d.takes(agent) && (!run.yields || d.mayTakeLast(agent))
 }
 

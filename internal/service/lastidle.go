@@ -38,6 +38,8 @@ type idle struct {
 	blocking []string
 	since    time.Time
 	period   uint64
+	// left are the agents the walk leaves to the ordinary dispatch (leaveToOrdinary).
+	left map[uuid.UUID]bool
 }
 
 // fresh says whether a walk may still begin on the look. A walk asks once, when it begins: what it
@@ -121,6 +123,19 @@ func (d *AgentDispatch) lookLast(ctx context.Context) {
 	d.idle = found
 	defer func() { d.idle = nil }()
 	d.assignWaiting()
+}
+
+// leaveToOrdinary takes out of the walk of a look every agent that could take the ordinary run
+// now. That walk gives out no ordinary run: a free slot may be one assign() is about to offer the
+// units first (B123), and no run that goes last is to pass an ordinary one that could take it. Each
+// turn of the loop takes one more agent out. The caller holds the mutex.
+func (d *AgentDispatch) leaveToOrdinary(run *waitingRun, routes imageRoutes) {
+	for agent, _ := d.route(run, routes); agent != nil; agent, _ = d.route(run, routes) {
+		if d.idle.left == nil {
+			d.idle.left = map[uuid.UUID]bool{}
+		}
+		d.idle.left[agent.key] = true
+	}
 }
 
 // mayTakeLast says whether the agent may be given work that goes last: only in a walk of a look

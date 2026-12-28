@@ -197,6 +197,45 @@ func TestATickGivesOutNoOrdinaryRun(t *testing.T) {
 	}
 }
 
+// The walk of a look leaves to the ordinary dispatch only the agents that could take a waiting
+// ordinary run: a run that goes last has the others, and passes none on these (B174).
+func TestAnOrdinaryRunHoldsBackOnlyTheAgentsThatCouldTakeIt(t *testing.T) {
+	t.Parallel()
+	for name, table := range map[string]struct {
+		ordinary string // the project of the ordinary run that waits
+		taken    int
+	}{
+		"only the other agent could take it": {ordinary: "q", taken: 1},
+		"both agents could take it":          {ordinary: "p", taken: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dispatch, first, reached := newWalk(t, 1)
+			first.scope = model.NewAgentScope(nil, model.AgentProjects([]string{"p"}))
+			second := addAgent(dispatch, first, 1, "p", "q")
+			if table.ordinary == "p" {
+				second.scope = first.scope
+			}
+			dispatch.blockingProjects = func(context.Context) ([]string, error) { return nil, nil }
+			last, ordinary := waitingFor("p", true), waitingFor(table.ordinary, false)
+			dispatch.queue.add(last)
+			dispatch.queue.add(ordinary)
+
+			dispatch.lookLast(t.Context())
+			for range table.taken {
+				<-reached
+			}
+
+			require.Len(t, dispatch.writing, table.taken)
+			require.Equal(t, table.taken == 1, dispatch.givenOut(last.run))
+			require.Equal(t, 1, second.freeSlots())
+			for _, waiting := range dispatch.queue.waiting {
+				require.False(t, waiting.waitedForImage, "the walk notes nothing on a run it leaves")
+			}
+		})
+	}
+}
+
 // A look that fails, panics or was read in a leading period before gives out nothing that goes last.
 func TestALookThatDoesNotCountGivesOutNothing(t *testing.T) {
 	t.Parallel()
