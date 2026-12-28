@@ -189,7 +189,7 @@ func TestALookThatDoesNotCountGivesOutNothing(t *testing.T) {
 		"failed":   {read: func(*AgentDispatch) ([]string, error) { return nil, errors.New("the database is away") }, failures: 1},
 		"panicked": {read: func(*AgentDispatch) ([]string, error) { panic("boom") }, failures: 1},
 		"turned old": {read: func(*AgentDispatch) ([]string, error) {
-			time.Sleep(idleFresh + 100*time.Millisecond)
+			time.Sleep(idleFresh + 100*time.Millisecond) //nolint:forbidigo // only time turns a look old
 			return nil, nil
 		}},
 		"of a period before": {read: func(dispatch *AgentDispatch) ([]string, error) {
@@ -456,7 +456,7 @@ func TestAPendingOfferKeepsTheLook(t *testing.T) {
 		select {
 		case runs := <-asked:
 			return runs
-		case <-time.After(5 * time.Second):
+		case <-time.After(5 * time.Second): //nolint:forbidigo // without the second call the test would hang
 			return nil
 		}
 	}
