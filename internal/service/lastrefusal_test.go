@@ -29,6 +29,8 @@ func (l *looks) options(options testapplication.ExecutionOptions) testapplicatio
 		}
 	}
 	options.OnAgents = true
+	// the run that comes and goes is one older than it holds anything back: it is not to expire
+	options.WaitingDeadline = time.Hour
 	options.Dispatched = func(dispatch *service.AgentDispatch) { dispatch.AroundLook(call(&l.before), call(&l.after)) }
 	return options
 }
@@ -57,6 +59,8 @@ func (l *looks) comingBetween(t *testing.T, application *testapplication.Applica
 		l.after.Store(nil)
 		l.before.Store(nil)
 		old()
+		require.Equal(t, model.RunStateWaiting, awaitRun(t, application, requested.ID, func(model.Run) bool { return true }).State,
+			"it was there all along")
 	}
 }
 
