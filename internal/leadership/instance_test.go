@@ -548,6 +548,30 @@ func TestAStartOvertakenByAnotherInstanceAfterItsRaiseEnds(t *testing.T) {
 	}
 }
 
+// moveReports ends the server's report sessions on former until one is open on next. Once is not
+// enough: a session that was still being opened when the address moved arrives on former all the
+// same, and the server goes on confirming there. It answers no error once a session is on next.
+func moveReports(ctx context.Context, former, next *pgx.Conn, server *candidate) error {
+	ctx, cancel := context.WithTimeout(ctx, leaderEvent)
+	defer cancel()
+	for {
+		if err := endSessions(ctx, former, reportSuffix); err != nil {
+			return err
+		}
+		var arrived bool
+		err := next.QueryRow(ctx, "SELECT count(*) > 0 FROM pg_stat_activity WHERE application_name = $1",
+			server.ApplicationName()+reportSuffix).Scan(&arrived)
+		if err != nil || arrived {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("no report session arrived on the other instance: %w", ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 // endSessions ends every session of an application_name that ends in suffix.
 func endSessions(ctx context.Context, instance *pgx.Conn, suffix string) error {
 	_, err := instance.Exec(ctx,
@@ -628,7 +652,7 @@ func TestAConfirmationOnAnotherInstanceDoesNotKeepALeaderLeading(t *testing.T) {
 	two.replicate(t)
 
 	two.relay.decide(func(name string) bool { return strings.HasSuffix(name, reportSuffix) })
-	require.NoError(t, endSessions(t.Context(), two.first, reportSuffix))
+	require.NoError(t, moveReports(t.Context(), two.first, two.second, leader.candidate))
 
 	require.Eventually(t, func() bool {
 		err := leader.Confirm(t.Context())
@@ -664,7 +688,7 @@ func TestAConfirmationFromTheRaiseOnCommitsOnTheRaisingInstanceOnly(t *testing.T
 	require.NoError(t, err)
 
 	two.relay.toSecond()
-	require.NoError(t, endSessions(t.Context(), two.first, reportSuffix))
+	require.NoError(t, moveReports(t.Context(), two.first, two.second, standby))
 
 	require.Eventually(t, func() bool { return two.relay.connections(reportSuffix) > 1 }, leaderEvent, 10*time.Millisecond, "it connects there")
 	testwait.Never(t, func() bool {
@@ -681,11 +705,12 @@ func TestAStrayConfirmationDoesNotDeposeAClaim(t *testing.T) {
 	two := newInstances(t)
 	timing := still()
 	timing.Report, timing.Confirm = time.Hour, 50*time.Millisecond
-	standby := newStandbyWith(t, two.relay.url, two.installation, timing, func(options *leadership.Options) {
+	var standby *candidate // the migration asks it
+	standby = newStandbyWith(t, two.relay.url, two.installation, timing, func(options *leadership.Options) {
 		options.Migrate = func(ctx context.Context, _ *sql.DB) error {
 			before := two.relay.connections(reportSuffix)
 			two.relay.toSecond()
-			if err := endSessions(ctx, two.first, reportSuffix); err != nil {
+			if err := moveReports(ctx, two.first, two.second, standby); err != nil {
 				return err
 			}
 			// it has asked there: a confirmation was run, or a session opened and given up twice
@@ -725,7 +750,7 @@ func TestAConfirmationWhilePausedCommitsOnTheDrainedInstanceOnly(t *testing.T) {
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 
 	two.relay.decide(func(name string) bool { return strings.HasSuffix(name, reportSuffix) })
-	require.NoError(t, endSessions(t.Context(), two.first, reportSuffix))
+	require.NoError(t, moveReports(t.Context(), two.first, two.second, leader.candidate))
 
 	require.Eventually(t, func() bool {
 		err = leader.Confirm(t.Context())
