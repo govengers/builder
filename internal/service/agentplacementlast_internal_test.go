@@ -83,3 +83,19 @@ func TestANeededPartThatGoesLastCountsForBothRulesWhileItIsWritten(t *testing.T)
 	require.Equal(t, map[uuid.UUID]int{agent.key: neededPlaces}, apart)
 	require.Equal(t, map[uuid.UUID]int{project: 1}, yielding)
 }
+
+// The record says which runs go last, so an assignment a server registers from it, at its start or
+// after a takeover, counts as one, until it is dropped.
+func TestAnAssignmentTakenFromTheRecordCountsAsGoingLast(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	run := model.Run{ID: uuid.New(), ProjectID: uuid.New(), Last: true, AgentID: &agent.key, Assignment: &model.Assignment{Session: agent.session, Fence: 1}}
+
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	require.True(t, dispatch.registerRun(run, agent.key))
+	require.Equal(t, map[uuid.UUID]int{run.ProjectID: 1}, dispatch.yieldingByProject())
+
+	dispatch.drop(run.ID)
+	require.Empty(t, dispatch.yieldingByProject())
+}
