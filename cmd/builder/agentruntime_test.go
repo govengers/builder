@@ -68,6 +68,31 @@ func TestTheAgentsRuntimeSettings(t *testing.T) { //nolint:paralleltest // t.Set
 	require.ErrorContains(t, err, `RUNTIME is "podman", not docker or kubernetes`)
 }
 
+// A sandbox's pod requests a tenth of a processor, or what SANDBOX_CPU_REQUEST says, up to its
+// limit SANDBOX_CPUS; the agent does not start with another value.
+func TestTheAgentsSandboxCPURequest(t *testing.T) { //nolint:paralleltest // t.Setenv
+	inCluster(t)
+	t.Setenv("SANDBOX_CPUS", "4")
+	requested := func() float64 {
+		values, err := loadAgentSettings()
+		require.NoError(t, err)
+		return sandboxPodOptions(values, clusterPlace{}, "instance-1").CPURequest
+	}
+	t.Setenv("SANDBOX_CPU_REQUEST", "") // restored at the test's end
+	require.NoError(t, os.Unsetenv("SANDBOX_CPU_REQUEST"))
+	require.InDelta(t, 0.1, requested(), 0)
+	for set, want := range map[string]float64{"0.001": 0.001, "1": 1, "2.5": 2.5, "4": 4} {
+		t.Setenv("SANDBOX_CPU_REQUEST", set)
+		require.InDelta(t, want, requested(), 0, set)
+	}
+	require.Contains(t, printedSettings(t), "SANDBOX_CPU_REQUEST")
+	for _, refused := range []string{"0", "-1", "0.0009", "4.001", "NaN", "+Inf", "500m"} {
+		t.Setenv("SANDBOX_CPU_REQUEST", refused)
+		_, err := loadAgentSettings()
+		require.ErrorContains(t, err, `SANDBOX_CPU_REQUEST is "`+refused+`", not a number from 0.001 to SANDBOX_CPUS (4)`)
+	}
+}
+
 // printedSettings is what the agent's start prints of its settings.
 func printedSettings(t *testing.T) string {
 	t.Helper()

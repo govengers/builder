@@ -435,7 +435,8 @@ the caches can take more than the setting while runs use them. The agent removes
 `RUNTIME` (default `docker`) says what runs the sandboxes. `kubernetes` is for an agent that is itself a
 pod (design B156, `docs/deployment.md`, "An agent in a cluster"): it reads `AGENT_NODE`, `AGENT_CLAIM`,
 `AGENT_POD_NAME` and `AGENT_POD_UID` (all required), `SANDBOX_PULL_SECRET` and `SANDBOX_PRIORITY_CLASS`
-(empty for none) and the registry's login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` (all three
+(empty for none), `SANDBOX_CPU_REQUEST` (default `0.1`: the processors each sandbox's pod requests, from
+0.001 to `SANDBOX_CPUS`, its limit; with another value the agent does not start) and the registry's login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` (all three
 or none), and refuses to start with `DOCKER_SOCKET` or `CGROUP_ROOT` set. Its start check asks for the
 rights on pods and runs one command in a sandbox instead of the probe of the cgroups.
 

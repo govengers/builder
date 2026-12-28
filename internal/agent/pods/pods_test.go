@@ -600,3 +600,14 @@ func TestASandboxAsksEveryNameAsItIs(t *testing.T) {
 		Options:     []corev1.PodDNSConfigOption{{Name: "ndots", Value: new("1")}},
 	}, spec.DNSConfig)
 }
+
+// The request an agent sets is what its sandboxes' pods ask for; the limit stays the sandbox's.
+func TestTheSandboxPodRequestsTheOptionsProcessors(t *testing.T) {
+	t.Parallel()
+	cluster := newCluster(t, func(options *Options) { options.CPURequest = 1 })
+
+	resources := cluster.pod(t, cluster.create(t)).Spec.Containers[0].Resources
+
+	require.Equal(t, "1", resources.Requests.Cpu().String())
+	require.Equal(t, "8", resources.Limits.Cpu().String())
+}
