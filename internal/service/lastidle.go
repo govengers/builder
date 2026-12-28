@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"time"
@@ -38,8 +39,9 @@ type idle struct {
 	blocking []string
 	since    time.Time
 	period   uint64
-	// left are the agents the walk leaves to the ordinary dispatch (leaveToOrdinary).
-	left map[uuid.UUID]bool
+	// left are the agents the walk leaves to the ordinary dispatch, and waits the projects of which
+	// it gives out no run that goes last (leaveToOrdinary).
+	left, waits map[uuid.UUID]bool
 }
 
 // fresh says whether a walk may still begin on the look. A walk asks once, when it begins: what it
@@ -125,17 +127,36 @@ func (d *AgentDispatch) lookLast(ctx context.Context) {
 	d.assignWaiting()
 }
 
-// leaveToOrdinary takes out of the walk of a look every agent that could take the ordinary run
-// now. That walk gives out no ordinary run: a free slot may be one assign() is about to offer the
-// units first (B123), and no run that goes last is to pass an ordinary one that could take it. Each
-// turn of the loop takes one more agent out. The caller holds the mutex.
-func (d *AgentDispatch) leaveToOrdinary(run *waitingRun, routes imageRoutes) {
-	for agent, _ := d.route(run, routes); agent != nil; agent, _ = d.route(run, routes) {
-		if d.idle.left == nil {
-			d.idle.left = map[uuid.UUID]bool{}
-		}
-		d.idle.left[agent.key] = true
+// keptFromLook says whether the walk of a look does not give the run out: every ordinary one, for
+// which it leaves what that needs, and one that goes last of a project such a run waits of. The
+// turns ask all ordinary runs before any that goes last. The caller holds the mutex.
+func (d *AgentDispatch) keptFromLook(run *waitingRun, routes imageRoutes) bool {
+	if !run.yields {
+		d.leaveToOrdinary(run, routes)
+		return true
 	}
+	return d.idle.waits[run.project]
+}
+
+// leaveToOrdinary takes out of the walk of a look what the ordinary run needs to start now: every
+// agent that could take it, and, when there is one, its project's place under maximumRunning, of
+// which the walk then gives out no run that goes last. That walk gives out no ordinary run: a free
+// slot may be one assign() is about to offer the units first (B123). Which agents could take the
+// run is asked without the ones other runs left out: it may be one of those it starts on. Each turn
+// of the loop takes one more agent out. The caller holds the mutex.
+func (d *AgentDispatch) leaveToOrdinary(run *waitingRun, routes imageRoutes) {
+	before, could := d.idle.left, map[uuid.UUID]bool{}
+	d.idle.left = could
+	for agent, _ := d.route(run, routes); agent != nil; agent, _ = d.route(run, routes) {
+		could[agent.key] = true
+	}
+	if len(could) > 0 {
+		if d.idle.waits == nil {
+			d.idle.waits = map[uuid.UUID]bool{}
+		}
+		d.idle.waits[run.project] = true
+	}
+	maps.Copy(could, before)
 }
 
 // mayTakeLast says whether the agent may be given work that goes last: only in a walk of a look

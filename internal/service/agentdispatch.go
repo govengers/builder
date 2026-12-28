@@ -1095,8 +1095,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		if run.yields && d.idle == nil || granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
 			return false
 		}
-		if d.idle != nil && !run.yields {
-			d.leaveToOrdinary(run, routes)
+		if d.idle != nil && d.keptFromLook(run, routes) {
 			return false
 		}
 		agent, until := d.route(run, routes)

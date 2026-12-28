@@ -222,16 +222,49 @@ func TestAnOrdinaryRunHoldsBackOnlyTheAgentsThatCouldTakeIt(t *testing.T) {
 			dispatch.queue.add(ordinary)
 
 			dispatch.lookLast(t.Context())
+
+			require.Len(t, dispatch.writing, table.taken) // before the wait, which a missing write never ends
 			for range table.taken {
 				<-reached
 			}
-
-			require.Len(t, dispatch.writing, table.taken)
 			require.Equal(t, table.taken == 1, dispatch.givenOut(last.run))
 			require.Equal(t, 1, second.freeSlots())
 			for _, waiting := range dispatch.queue.waiting {
 				require.False(t, waiting.waitedForImage, "the walk notes nothing on a run it leaves")
 			}
+		})
+	}
+}
+
+// What an ordinary run needs to start includes its project's place: the walk of a look gives no run
+// of that project that goes last to an agent the ordinary run cannot take (B174).
+func TestARunThatGoesLastUsesNoPlaceOfAWaitingRunsProject(t *testing.T) {
+	t.Parallel()
+	for name, another := range map[string]bool{
+		"the agent is its own":                           false,
+		"another ordinary run left the agent out before": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// only the first agent takes the files of a part, so only it takes a run that follows one
+			dispatch, first, _ := newWalk(t, 2)
+			first.partFiles = true
+			addAgent(dispatch, first, 1)
+			dispatch.blockingProjects = func(context.Context) ([]string, error) { return nil, nil }
+			last, ordinary := waitingFor("p", true), waitingFor("p", false)
+			last.project, ordinary.follows = ordinary.project, true
+			dispatch.queue.limits = map[uuid.UUID]int{ordinary.project: 1}
+			dispatch.queue.add(last)
+			dispatch.queue.add(ordinary)
+			if another {
+				before := waitingFor("q", false)
+				before.follows, before.queuedAt = true, ordinary.queuedAt.Add(-time.Hour)
+				dispatch.queue.add(before)
+			}
+
+			dispatch.lookLast(t.Context())
+
+			require.Empty(t, dispatch.writing)
 		})
 	}
 }
