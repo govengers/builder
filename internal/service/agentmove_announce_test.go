@@ -57,6 +57,7 @@ func (m *moveCommit) awaitChange() {
 	for deadline := time.Now().Add(changeAwait); time.Now().Before(deadline); {
 		if m.queuedReads() > m.before.Load() && application.Execution.Dispatcher.ChangesHandled() {
 			m.seen.Store(true)
+			time.Sleep(time.Second) //nolint:forbidigo // whatever the change sets off besides has this long, which nothing says
 			return
 		}
 		time.Sleep(time.Millisecond) //nolint:forbidigo // the pace of a loop
@@ -64,7 +65,7 @@ func (m *moveCommit) awaitChange() {
 }
 
 // changeAwait is below the bound of one write of the record, which the held answer is part of.
-const changeAwait = 4 * time.Second
+const changeAwait = 3 * time.Second
 
 func (m *moveCommit) wrap(dial pgconn.DialFunc) pgconn.DialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {

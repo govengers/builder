@@ -481,6 +481,7 @@ func TestAResynchronisationWritesTheLogsItFindsOwed(t *testing.T) {
 	later := requestRef(t, application, commit)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": later.String()})
 	require.Eventually(t, application.Execution.Dispatcher.ChangesHandled, testapplication.AwaitDeadline, 5*time.Millisecond)
+	time.Sleep(time.Second) //nolint:forbidigo // whatever those changes set off besides has this long
 	_, err = application.Pool.Exec(t.Context(), "INSERT INTO run_unit_logs (run_id) VALUES ($1)", run)
 	require.NoError(t, err)
 

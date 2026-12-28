@@ -244,6 +244,7 @@ func (r *countedListings) RunCommits(ctx context.Context, project uuid.UUID) (ma
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room for the later listings to meet: they are not held
 	return r.Repositories.RunCommits(ctx, project)
 }
 

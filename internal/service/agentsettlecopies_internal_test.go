@@ -209,6 +209,7 @@ func TestSettledsThatWaitAtOnceShareOneConfirmation(t *testing.T) {
 		go ask()
 	}
 	require.Eventually(t, func() bool { return waitingForConfirmation(dispatch) == 51 }, 10*time.Second, time.Millisecond, "all have asked")
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // a commit beside the one under way would begin now, which nothing else says
 
 	release <- struct{}{}
 	require.NoError(t, <-answered)
