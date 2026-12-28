@@ -32,6 +32,9 @@ type waitingRun struct {
 	splitQueuedAt time.Time
 	// first is a run that goes first within its project (B174).
 	first bool
+	// yields is a run that goes last (B174): behind all other waiting work, and given out only
+	// while no other work is on its way (lastidle.go).
+	yields bool
 	// split is a part's split run.
 	split uuid.UUID
 	// The agents' dispatch routes by the run's image (agentroute.go): when it took the run, and
@@ -72,7 +75,12 @@ func compareWaiting(left, right waitingRun) int {
 // project that uses first may be served later than its oldest run would have been. While slots are
 // handed out, another project loses at most one tie for each run or unit that jumped ahead. As slots
 // free, the order may differ further from the one without first; between projects it is still made
-// by who executes fewest (B174). A project at its limit is passed over. The owner's mutex guards it.
+// by who executes fewest (B174). A project at its limit is passed over.
+//
+// Work that goes last (B174) is a tier of its own behind all other waiting work, the held one
+// included. Whether any of it may go at all the owner says with eligible (lastidle.go). Within the
+// tier the same order holds. Among the other work a project counts without what it executes of this
+// tier, so that it never costs a turn. The owner's mutex guards it.
 type turns struct {
 	waiting []waitingRun // oldest first
 	// firsts counts the waiting runs that go first; with none, no project's candidate is looked for.
@@ -81,6 +89,9 @@ type turns struct {
 	red map[uuid.UUID]time.Time
 	// limits are the projects' most runs executing at once; a project without an entry has none.
 	limits map[uuid.UUID]int
+	// yielding counts, of what each project executes now, the runs that go last. The owner sets it
+	// with the counts it asks for a turn with.
+	yielding map[uuid.UUID]int
 }
 
 // add puts a run among the waiting ones; the caller has seen it is not among them.
@@ -145,7 +156,18 @@ func (t *turns) take(position int, running map[uuid.UUID]int) waitingRun {
 	taken := t.waiting[position]
 	t.drop(position)
 	running[taken.project]++
+	if taken.yields {
+		t.countYielding(taken.project)
+	}
 	return taken
+}
+
+// countYielding counts one more run of the project that goes last among those it executes.
+func (t *turns) countYielding(project uuid.UUID) {
+	if t.yielding == nil {
+		t.yielding = map[uuid.UUID]int{}
+	}
+	t.yielding[project]++
 }
 
 // turn is the position of the waiting run whose turn it is, taking nothing. eligible is asked only
@@ -153,18 +175,33 @@ func (t *turns) take(position int, running map[uuid.UUID]int) waitingRun {
 // refused it.
 func (t *turns) turn(running map[uuid.UUID]int, eligible func(*waitingRun) bool) (int, bool) {
 	now := time.Now()
-	if position, found := t.turnAmong(running, eligible, now, false); found {
-		return position, true
+	for _, yields := range []bool{false, true} {
+		ofTier, ahead := tier(yields, eligible), t.yielding
+		if yields {
+			ahead = nil
+		}
+		for _, held := range []bool{false, true} {
+			if position, found := t.turnAmong(running, ahead, ofTier, now, held); found {
+				return position, true
+			}
+		}
 	}
-	return t.turnAmong(running, eligible, now, true)
+	return -1, false
+}
+
+// tier is eligible among the runs that go last, or among the others; it asks eligible of no run of
+// the other kind.
+func tier(yields bool, eligible func(*waitingRun) bool) func(*waitingRun) bool {
+	return func(run *waitingRun) bool { return run.yields == yields && eligible(run) }
 }
 
 // turnAmong is turn among the runs that are held, or among those that are not: each project's
 // candidate is the run it would give the slot to (goesFirst), and the projects are compared by the
 // runs they execute and then by their candidates' own age, so a project that takes a first run
-// takes a young one into the comparison with the others (B174).
+// takes a young one into the comparison with the others (B174). A project is compared without its
+// uncounted runs, its limit with them.
 func (t *turns) turnAmong(
-	running map[uuid.UUID]int, eligible func(*waitingRun) bool, now time.Time, held bool,
+	running, uncounted map[uuid.UUID]int, eligible func(*waitingRun) bool, now time.Time, held bool,
 ) (int, bool) {
 	best, fewest := -1, 0
 	var passed map[uuid.UUID]bool // projects already looked at whose candidate is not their oldest run
@@ -173,8 +210,9 @@ func (t *turns) turnAmong(
 			break // none executes fewer, and every later run is younger
 		}
 		oldest := &t.waiting[position]
-		count := running[oldest.project]
-		if t.held(oldest, now) != held || t.atLimit(oldest.project, count) ||
+		executes := running[oldest.project]
+		count := executes - uncounted[oldest.project]
+		if t.held(oldest, now) != held || t.atLimit(oldest.project, executes) ||
 			best >= 0 && (count > fewest || count == fewest && position > best) || passed[oldest.project] || !eligible(oldest) {
 			continue
 		}
@@ -259,7 +297,7 @@ func (t *turns) atLimit(project uuid.UUID, count int) bool {
 func (t *turns) share(
 	free int, executing map[uuid.UUID]int, units []model.WaitingUnits, eligible func(*waitingRun) bool,
 ) (shares, granted map[uuid.UUID]int) {
-	runs := turns{waiting: slices.Clone(t.waiting), firsts: t.firsts, red: t.red, limits: t.limits}
+	runs := turns{waiting: slices.Clone(t.waiting), firsts: t.firsts, red: t.red, limits: t.limits, yielding: maps.Clone(t.yielding)}
 	running, left := maps.Clone(executing), slices.Clone(units)
 	if running == nil {
 		running = map[uuid.UUID]int{}
@@ -310,9 +348,9 @@ func (t *turns) due(running map[uuid.UUID]int, units []model.WaitingUnits, eligi
 	due := slot{run: -1, units: -1}
 	withUnits := map[uuid.UUID]bool{}
 	for index, waiting := range units {
-		count := running[waiting.Project]
+		count := running[waiting.Project] - t.yielding[waiting.Project]
 		// each project stands once: with the units of it that rank first
-		if index != leadingUnits(units, waiting.Project) || t.atLimit(waiting.Project, count) {
+		if index != leadingUnits(units, waiting.Project) || t.atLimit(waiting.Project, running[waiting.Project]) {
 			continue
 		}
 		withUnits[waiting.Project] = true
@@ -327,7 +365,7 @@ func (t *turns) due(running map[uuid.UUID]int, units []model.WaitingUnits, eligi
 	}
 	position, found := t.turn(running, func(run *waitingRun) bool { return !withUnits[run.project] && eligible(run) })
 	if found && (len(withUnits) == 0 || !t.held(&t.waiting[position], now)) {
-		candidate := slot{run: position, units: -1, executing: running[t.waiting[position].project], age: t.waiting[position].turnAt()}
+		candidate := slot{run: position, units: -1, executing: running[t.waiting[position].project] - t.yielding[t.waiting[position].project], age: t.waiting[position].turnAt()}
 		if candidate.before(due) {
 			due = candidate
 		}

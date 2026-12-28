@@ -22,7 +22,7 @@ type dispatchMetrics struct {
 }
 
 // The outcomes of an assignment's write, the label set of builder_assignments_total.
-var assignOutcomes = []string{assignSent, assignWelcome, assignEnded, assignFailed, assignMoved}
+var assignOutcomes = []string{assignSent, assignWelcome, assignEnded, assignFailed, assignMoved, assignBlocked}
 
 // assignMoved is an assignment the record refused: the run moved meanwhile.
 const assignMoved = "moved"

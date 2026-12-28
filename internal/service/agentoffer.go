@@ -41,15 +41,18 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	if !d.takes(agent) { // any agent that takes work: no route by image
 		return
 	}
-	runs := d.takeableRuns(agent.key)
-	if len(runs) == 0 {
+	runs, last := d.lastOf(d.takeableRuns(agent.key))
+	if !d.mayTakeLast(agent) {
+		last = nil
+	}
+	if len(runs) == 0 && len(last) == 0 {
 		return
 	}
 	free := agent.freeSlots()
 	d.offering[agent.key] = &unitOffer{}
 	agent.pending += free
 	d.inflight[agent.key]++
-	go d.nextUnits(d.leadingContext(), agent, unitSlots{free: free, runs: runs, period: d.period})
+	go d.nextUnits(d.leadingContext(), agent, unitSlots{free: free, runs: runs, last: last, look: d.idle, period: d.period})
 }
 
 // nextUnits takes the source's next units of the agent: each assignment is created in the source's
@@ -71,12 +74,13 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 		slots.reserved -= len(batch) // takeBatch gives each one's pending back
 		d.takeBatch(ctx, &slots, batch)
 	}
-	writing, release := d.hub.fence(ctx)
-	failed, err := d.handOut(writing, &slots, take)
-	release()
+	err := d.handOutSteps(ctx, &slots, take)
+	if errors.Is(err, model.ErrBlocked) { // work came meanwhile: the next look asks again (B174)
+		we.Bool("units.blocked", true)
+		err = nil
+	}
 	if err != nil {
 		we.Failure(err)
-		take(d.committed(ctx, failed))
 	}
 	we.Int("units.assigned", taken)
 	if err == nil {
@@ -101,6 +105,46 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 		d.offerAnew(&slots) // before the runs: units hold their slots first
 	}
 	d.assignWaiting()
+}
+
+// handOutSteps hands the agent the units of the runs that do not go last, then, in a step of their
+// own, those of the runs that do; what a failed step committed is taken too.
+func (d *AgentDispatch) handOutSteps(ctx context.Context, slots *unitSlots, take func([]model.Assignment)) error {
+	writing, release := d.hub.fence(ctx)
+	var failed []model.Assignment
+	var err error
+	if len(slots.runs) > 0 {
+		failed, err = d.handOut(writing, slots, take)
+	}
+	if err == nil && d.lastStep(slots) {
+		failed, err = d.handOut(writing, slots, take)
+	}
+	release()
+	if err != nil {
+		take(d.committed(ctx, failed))
+	}
+	return err
+}
+
+// lastStep turns a call to the units runs that go last, once the other units had the agent's
+// slots: the queued runs get theirs first, then what is left is theirs, while the call's look is
+// still fresh and finds nothing on its way. It says whether there is anything to ask for.
+func (d *AgentDispatch) lastStep(slots *unitSlots) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if len(slots.last) == 0 || !d.owns(slots.period) {
+		return false
+	}
+	d.release(slots)
+	d.assignWaiting()
+	agent := slots.agent
+	if d.agents[agent.key] != agent || !slots.look.lets(agent.takesProject) || agent.freeSlots() == 0 {
+		return false
+	}
+	slots.runs, slots.yields = slots.last, true
+	slots.reserved = agent.freeSlots()
+	agent.pending += slots.reserved
+	return true
 }
 
 // takeBatch makes the units one call of the source committed the agent's and sends them, before

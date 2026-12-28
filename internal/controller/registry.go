@@ -362,7 +362,7 @@ func (c *controllers) requestRun(ctx context.Context, _ *livewire.NoParameters, 
 		line = *body.Line
 	}
 	requested, err := c.runs.Request(ctx, model.NewRun{
-		Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh, First: body.First != nil && *body.First, RequestID: body.RequestID, Line: line,
+		Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh, First: body.First != nil && *body.First, Last: body.Last != nil && *body.Last, RequestID: body.RequestID, Line: line,
 	})
 	if err != nil {
 		return nil, responseError(err)

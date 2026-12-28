@@ -14,8 +14,10 @@ import (
 // The conditions callers branch on (ERR-005); the repository maps the driver's errors to them
 // (DAT-004) and the controller maps them to responses (API-002).
 var (
-	ErrNotFound         = errors.New("not found")
-	ErrConflict         = errors.New("conflict")
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+	// ErrBlocked refuses to give out work that goes last while other work is on its way (B174).
+	ErrBlocked          = errors.New("other work is on its way: work that goes last waits")
 	ErrInvalid          = errors.New("invalid")
 	ErrPermissionDenied = errors.New("permission denied")
 	// ErrTooLarge is more bytes than a bound admits.

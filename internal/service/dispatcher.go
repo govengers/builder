@@ -228,7 +228,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		local, err := newLocalAgents(localAgentsOptions{
 			executions: options.ExecutionService, sandboxes: options.Sandboxes, logs: options.Logs, emitter: options.Emitter,
 			afterFunc: dispatcher.afterFunc, slots: options.Slots, slotsChanged: options.SlotsChanged, goOwned: dispatcher.goOwned,
-			redispatch: dispatcher.redispatch,
+			redispatch: dispatcher.redispatch, blockingProjects: options.RunService.BlockingProjects,
 		})
 		if err != nil {
 			return nil, err

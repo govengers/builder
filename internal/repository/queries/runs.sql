@@ -1,16 +1,16 @@
 -- name: InsertRun :one
 -- A run as requested (design B10). A request that names a request id the key already used for the
 -- project is that request again (B131): it creates nothing, and answers the run the first one
--- created, provided it asks the same (recipe, fresh, first, a push or the same ref; else no row, a
+-- created, provided it asks the same (recipe, fresh, first, last, a push or the same ref; else no row, a
 -- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
 -- first answer, and its token, may never have reached the client. The run's id and its token's
 -- hash say which happened.
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at, line, first_in_project)
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at, line, first_in_project, last_of_all)
 VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id), @parts,
-        CASE WHEN @state::text = 'queued' THEN now() END, sqlc.narg(line), @first_in_project)
+        CASE WHEN @state::text = 'queued' THEN now() END, sqlc.narg(line), @first_in_project, @last_of_all)
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
-WHERE runs.recipe = EXCLUDED.recipe AND runs.fresh = EXCLUDED.fresh AND runs.first_in_project = EXCLUDED.first_in_project
+WHERE runs.recipe = EXCLUDED.recipe AND runs.fresh = EXCLUDED.fresh AND runs.first_in_project = EXCLUDED.first_in_project AND runs.last_of_all = EXCLUDED.last_of_all
   AND (runs.push_token_hash IS NULL) = (EXCLUDED.push_token_hash IS NULL)
   AND (EXCLUDED.push_token_hash IS NOT NULL OR runs.commit_hash = EXCLUDED.commit_hash)
 RETURNING id, push_token_hash;
@@ -25,11 +25,11 @@ FOR UPDATE;
 -- name: RepeatRun :one
 -- A request repeated under its request id, against the run the first one created (B131): it
 -- answers that run when the repeat asks the same as InsertRun's conflict compares it (recipe,
--- fresh, first, a push or the same ref; else no row, a conflict), and gives a run that still waits for
+-- fresh, first, last, a push or the same ref; else no row, a conflict), and gives a run that still waits for
 -- its push the new push token's hash.
 UPDATE runs SET
     push_token_hash = CASE WHEN state = 'waiting' AND push_token_hash IS NOT NULL THEN sqlc.narg(push_token_hash) ELSE push_token_hash END
-WHERE id = @id AND recipe = @recipe AND fresh = @fresh AND first_in_project = @first_in_project
+WHERE id = @id AND recipe = @recipe AND fresh = @fresh AND first_in_project = @first_in_project AND last_of_all = @last_of_all
   AND (push_token_hash IS NULL) = (sqlc.narg(push_token_hash)::bytea IS NULL)
   AND (sqlc.narg(push_token_hash)::bytea IS NOT NULL OR commit_hash = sqlc.narg(commit_hash))
 RETURNING push_token_hash;
@@ -287,9 +287,9 @@ UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running
 -- One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
 -- ascending in the declared order, so the queue keeps it.
 INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash,
-    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, part_files, queued_at, first_in_project)
+    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, part_files, queued_at, first_in_project, last_of_all)
 VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, 'queued', @commit_hash, @tree_hash,
-    @tree_files, @tree_bytes, @tree_submodules, @requested_by, @fresh, @parent_run, @part, @shard_index, @shard_total, @part_files, clock_timestamp(), @first_in_project);
+    @tree_files, @tree_bytes, @tree_submodules, @requested_by, @fresh, @parent_run, @part, @shard_index, @shard_total, @part_files, clock_timestamp(), @first_in_project, @last_of_all);
 
 -- name: ListPartRuns :many
 -- A split run's parts in declared order (design B136), on the index runs_parts.
@@ -546,3 +546,18 @@ UPDATE runs SET id = id WHERE id = @id AND state = 'waiting';
 -- A write that changes nothing but notifies the live reads of a queued run: a run moved off an
 -- agent is offered again by it (B176).
 UPDATE runs SET id = id WHERE id = @id AND state = 'queued';
+
+-- name: ListBlockingProjects :many
+-- The projects with work on its way that holds back the work that goes last (design B174): a run
+-- that does not go last and is queued, or runs and may still bring work (split or with units),
+-- each for at most busy_seconds, or waits for its source, for at most waiting_seconds. Through
+-- runs_open_state.
+SELECT DISTINCT projects.name
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.state IN ('waiting', 'queued', 'running') AND NOT runs.last_of_all
+  AND (runs.state = 'queued' AND coalesce(runs.queued_at, runs.created_at) > now() - make_interval(secs => @busy_seconds::double precision)
+    OR runs.state = 'running' AND (runs.parts IS NOT NULL OR runs.units IS NOT NULL)
+      AND coalesce(runs.started_at, runs.created_at) > now() - make_interval(secs => @busy_seconds::double precision)
+    OR runs.state = 'waiting' AND runs.created_at > now() - make_interval(secs => @waiting_seconds::double precision))
+ORDER BY projects.name
+LIMIT @maximum;

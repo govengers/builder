@@ -65,7 +65,7 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 		}
 		holds := routes.holds[candidate.key][image]
 		reported = reported || holds
-		if !d.takes(candidate) {
+		if !d.takesRun(candidate, run) {
 			continue
 		}
 		other.consider(candidate, last)
@@ -92,6 +92,13 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 		return nil, end
 	}
 	return other.agent(), time.Time{}
+}
+
+// takesRun says whether the agent takes work now, this run's: one that goes last only while
+// nothing is on its way of a project the agent takes (B174). It only chooses between agents: a run
+// no agent takes for this is not unserved or stranded.
+func (d *AgentDispatch) takesRun(agent *dispatchedAgent, run *waitingRun) bool {
+	return d.takes(agent) && (!run.yields || d.mayTakeLast(agent))
 }
 
 // latest is the last of the times.

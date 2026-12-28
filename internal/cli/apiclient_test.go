@@ -1014,6 +1014,31 @@ func newAPIClient(t *testing.T, handler http.HandlerFunc) *cli.APIClient {
 	return apiClient
 }
 
+// The server is asked to run it last, and a server of an earlier release, which does not know the
+// member, fails the request: it is never sent again without it (B174).
+func TestAPIClientAsksToGoLastAndNeverDropsIt(t *testing.T) {
+	t.Parallel()
+	var mutex sync.Mutex
+	var bodies []map[string]any
+	apiClient := newAPIClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		var received map[string]any
+		require.NoError(t, json.NewDecoder(request.Body).Decode(&received))
+		mutex.Lock()
+		defer mutex.Unlock()
+		bodies = append(bodies, received)
+		writer.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(writer, `{"code":"invalid_request","message":"invalid","fields":{"last":"unknown field"}}`)
+	})
+	request := checkRequest()
+	request.Last = true
+
+	_, err := apiClient.RequestRun(t.Context(), request)
+
+	require.Error(t, err)
+	require.Len(t, bodies, 1)
+	require.Equal(t, true, bodies[0]["last"])
+}
+
 // A server of an earlier release refuses the member line as unknown: the request is sent once
 // more without it, under the same request id. Any other refusal of it stands (B142).
 func TestARunsRequestDropsTheLineAnEarlierServerDoesNotKnow(t *testing.T) {

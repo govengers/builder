@@ -129,6 +129,9 @@ type Run struct {
 	// First is a run its requester asked to go first within its project (B174); a part has its
 	// split run's.
 	First bool
+	// Last is a run that goes behind all other waiting work, also work requested later (B174); a
+	// part has its split run's.
+	Last bool
 	// Line is where its requester works (B127), empty for none.
 	Line string
 	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
@@ -640,6 +643,7 @@ type NewRun struct {
 	Ref     *string
 	Fresh   bool // execute whatever the record holds (B74)
 	First   bool // go first within the project (B174)
+	Last    bool // go behind all other waiting work (B174)
 	// RequestID is the client's id of this request, nil without one: a request repeated with the
 	// same key, project and request id answers the run the first one created (B131).
 	RequestID *uuid.UUID
@@ -671,6 +675,9 @@ func (r NewRun) Validate() error {
 	}
 	if r.Line != "" && !linePattern.MatchString(r.Line) {
 		broken.add("line", "64 lower-case hex digits")
+	}
+	if r.First && r.Last {
+		broken.add("last", "cannot be combined with first")
 	}
 	return broken.err()
 }

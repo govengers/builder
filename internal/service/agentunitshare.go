@@ -23,6 +23,12 @@ type unitSlots struct {
 	agent    *dispatchedAgent
 	reserved int
 	offered  map[uuid.UUID]int
+	// last are the units runs that go last among those the agent may take, asked for once the
+	// others and the queued runs had their slots, and only on look, the look that found nothing
+	// on its way (lastidle.go). yields says that the call asks for them now.
+	last   map[uuid.UUID]bool
+	look   *idle
+	yields bool
 	// unused are the projects of which the call gave a held slot back without a unit taking it.
 	unused map[uuid.UUID]bool
 }
@@ -78,9 +84,10 @@ func (d *AgentDispatch) splitSlots(slots *unitSlots, waiting []model.WaitingUnit
 		runs := map[uuid.UUID]int{} // never nil: assignGranted takes any number then
 		if d.takes(agent) {
 			routes := d.imageRoutes()
+			d.queue.yielding = d.yieldingByProject()
 			more, runs = d.queue.share(agent.freeSlots(), d.executingByProject(), without(waiting, quota), func(run *waitingRun) bool {
-				if !d.mayGo(run) {
-					return false
+				if run.yields || !d.mayGo(run) {
+					return false // those that go last have the walk of the look (lastidle.go)
 				}
 				taker, _ := d.route(run, routes)
 				return taker == agent
@@ -183,6 +190,15 @@ func (d *AgentDispatch) countOffered(slots *unitSlots, project uuid.UUID, count 
 	}
 	slots.offered[project] += count
 	d.offered[project] += count
+	if slots.yields {
+		if d.offeredLast == nil {
+			d.offeredLast = map[uuid.UUID]int{}
+		}
+		d.offeredLast[project] += count
+		if d.offeredLast[project] == 0 {
+			delete(d.offeredLast, project)
+		}
+	}
 	if slots.offered[project] == 0 {
 		delete(slots.offered, project)
 	}

@@ -147,6 +147,7 @@ the process list, the configuration files and every output.
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
 | `--first` | go first among the project's waiting runs; see below |
+| `--last` | run only while no other work is on its way; see below |
 | `--no-supersede` | keep the runs of this worktree and branch that have not started |
 
 A run without `--ref` names where you work: a hash over an id that `builder` writes once into the
@@ -166,6 +167,24 @@ its oldest run would have. While slots are handed out, another project loses at 
 each run or unit that jumped ahead. As slots free, the order may differ further from the one without
 `--first`; between projects it is still made by who executes fewest.
 A server of an earlier release refuses the request.
+
+A run with `--last` is for work nobody waits for, a long suite beside the day's checks (design
+B174). It is given out only while no other work is on its way among the projects of the agent
+that would take it: no run without `--last` waits in the queue or for its source, and none runs
+that is split into parts or units. It also goes behind all other waiting work. A run queued or
+running for over an hour, and one that waits for its source for over ten minutes, holds it back
+no longer. Otherwise it waits without a bound. It stops nothing: a part of it that runs keeps
+its place until it ends. `--last` cannot be combined with `--first`, and the two do not reach
+equally far: `--first` moves a run ahead within its own project only, `--last` puts it behind
+every project. A server of an earlier release refuses the request.
+
+- A run without `--ref` is replaced, while it has not started, by the next run of the same key,
+  recipe, worktree and branch, one without `--last` included. Request a yielding run that must
+  last with `--ref HEAD` (it names no line).
+- The project's `maximumRunning` counts yielding work like any other. A yielding run that fills
+  the limit makes the project's next check wait until one of its parts ends.
+- `--first` is about the project's own queue, `--last` about everybody's: `--first` never gets a
+  run ahead of another project's, `--last` always puts it behind all of them.
 
 A recipe split into parts may give a part `inputs`, for example `["go.mod", "go.sum", "internal/..."]`.
 That part then sees only the files they name, so a change elsewhere answers it from the record. A

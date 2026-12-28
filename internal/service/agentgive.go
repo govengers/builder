@@ -29,8 +29,15 @@ var errPaused = errors.New("the leadership is paused")
 func (d *AgentDispatch) writeAssignment(ctx context.Context, run uuid.UUID, agent *dispatchedAgent, taken time.Time) (*model.Run, error) {
 	return d.takeRun(ctx, run, AgentTake{
 		Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key), Policy: d.agentPolicy(agent.key),
-		Build: d.buildFor(ctx),
+		Build: d.buildFor(ctx), Takes: d.takesOf(agent),
 	})
+}
+
+// takesOf is what the agent takes now, safe to ask without the mutex.
+func (d *AgentDispatch) takesOf(agent *dispatchedAgent) func(project string) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return agent.scope.Takes // of the scope as it is now
 }
 
 // writeImageMovedOnce is one attempt of the stale's write, fenced and bounded: none while the
@@ -61,6 +68,11 @@ func (d *AgentDispatch) writeImageMovedOnce(ctx context.Context, key, run uuid.U
 func (d *AgentDispatch) createUnit(ctx context.Context, agent *dispatchedAgent, next NewAssignment) (model.Assignment, error) {
 	if err := d.fitUnit(agent, next.Of); err != nil {
 		return model.Assignment{}, err
+	}
+	if next.Of.Last { // asked in the source's transaction, ctx's (B174)
+		if err := d.idleIn(ctx, d.takesOf(agent)); err != nil {
+			return model.Assignment{}, err
+		}
 	}
 	payload, err := payloadOf(next.Payload)
 	if err != nil {
@@ -119,7 +131,7 @@ func (d *AgentDispatch) registerRun(run model.Run, key uuid.UUID) bool {
 		d.rebindCopy(run.ID, key, current.fence, fence)
 	}
 	d.taken(run.ID)
-	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID}
+	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID, yields: run.Last}
 	if d.commands == nil {
 		d.commands = map[uuid.UUID]model.Run{}
 	}
@@ -196,7 +208,7 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		run, found = d.unitRuns[assignment.Run]
 	}
 	// A build and each unit occupy a slot: each counts for its run's project (B139).
-	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
+	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID, yields: run.Last}
 	d.running[assignment.ID] = owner
 	d.claimLog(assignment.ID, owner, assignment.Fence) // before its assign goes out (B128)
 	found = found && !d.over(assignment.Run)
