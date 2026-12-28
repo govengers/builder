@@ -317,10 +317,13 @@ const blockingProjectsBound = 10000
 // source for at most waiting. In ctx's transaction, if it carries one.
 func (r *RunRepository) BlockingProjects(ctx context.Context, busy, waiting time.Duration) ([]string, error) {
 	names, err := sqlc.New(r.transactions.database(ctx)).ListBlockingProjects(ctx, sqlc.ListBlockingProjectsParams{
-		BusySeconds: busy.Seconds(), WaitingSeconds: waiting.Seconds(), Maximum: blockingProjectsBound,
+		BusySeconds: busy.Seconds(), WaitingSeconds: waiting.Seconds(), Maximum: blockingProjectsBound + 1,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list the projects with work on its way: %w", mapError(err))
+	}
+	if len(names) > blockingProjectsBound { // a project left out would not be seen to block
+		return nil, fmt.Errorf("more than %d projects have work on its way: %w", blockingProjectsBound, model.ErrBlocked)
 	}
 	return names, nil
 }

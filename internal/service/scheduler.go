@@ -22,6 +22,8 @@ type Scheduler struct {
 	queue   turns
 	// idle is the look of the walk under way for work that goes last, nil outside one.
 	idle *idle
+	// period counts the pauses: a look read before one is dropped.
+	period uint64
 	// yielding are the slots' holders that go last (B174).
 	yielding map[uuid.UUID]bool
 	blocked  bool
@@ -106,6 +108,9 @@ func (s *Scheduler) Block(blocked bool) {
 // runs whose turn it is.
 func (s *Scheduler) Pause(paused bool) {
 	s.mutex.Lock()
+	if paused {
+		s.period++
+	}
 	s.paused = paused
 	s.startWaiting(false)
 }
@@ -121,17 +126,20 @@ func (s *Scheduler) Hold(held bool) {
 // held says whether the free slots are held; the caller holds the mutex.
 func (s *Scheduler) held() bool { return s.blocked || s.paused || s.holding }
 
-// lastWaits says whether a run that goes last waits.
-func (s *Scheduler) lastWaits() bool {
+// lastWaits says whether a run that goes last waits, and the leading period it is asked in.
+func (s *Scheduler) lastWaits() (waits bool, period uint64) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return slices.ContainsFunc(s.queue.waiting, func(run waitingRun) bool { return run.yields })
+	return slices.ContainsFunc(s.queue.waiting, func(run waitingRun) bool { return run.yields }), s.period
 }
 
-// startLast is a walk of a look, which may start runs that go last once no other waits.
+// startLast is a walk of a look, which may start runs that go last once no other waits, unless the
+// look turned old or was read before a pause.
 func (s *Scheduler) startLast(look *idle) {
 	s.mutex.Lock()
-	s.idle = look
+	if look.fresh() && look.period == s.period {
+		s.idle = look
+	}
 	s.startWaiting(false) // unlocks
 }
 

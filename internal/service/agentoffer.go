@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -17,7 +18,11 @@ import (
 // unitOffer is a call of the source that runs for an agent; again: the agent was offered units
 // while it ran, so it is asked once more. Every event that may give it some offers it, and the call
 // may have read before that event.
-type unitOffer struct{ again bool }
+// look is the newest look at the record that offered the agent meanwhile (lastidle.go).
+type unitOffer struct {
+	again bool
+	look  *idle
+}
 
 // offerUnits offers every agent's free slots; the caller holds the mutex.
 func (d *AgentDispatch) offerUnits() {
@@ -36,6 +41,9 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	}
 	if offer := d.offering[agent.key]; offer != nil {
 		offer.again = true // though its slots are all held by the call
+		if d.idle != nil {
+			offer.look = d.idle
+		}
 		return
 	}
 	if !d.takes(agent) { // any agent that takes work: no route by image
@@ -75,7 +83,8 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 		d.takeBatch(ctx, &slots, batch)
 	}
 	err := d.handOutSteps(ctx, &slots, take)
-	if errors.Is(err, model.ErrBlocked) { // work came meanwhile: the next look asks again (B174)
+	blocked := errors.Is(err, model.ErrBlocked)
+	if blocked { // work came meanwhile: the next look asks again (B174)
 		we.Bool("units.blocked", true)
 		err = nil
 	}
@@ -98,13 +107,19 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 	}
 	offer := d.offering[agent.key]
 	delete(d.offering, agent.key) // only now: one call of an agent at a time, its sends included
-	if current := d.agents[agent.key]; offer.again && current != nil && d.serving() {
-		d.offerTo(current)
+	look := cmp.Or(offer.look, slots.look)
+	if err != nil || blocked {
+		look = nil // work that goes last gets no slot of a call that failed or was refused
 	}
-	if err == nil { // a failed call's next try is retryLater's, which offers every agent
-		d.offerAnew(&slots) // before the runs: units hold their slots first
-	}
-	d.assignWaiting()
+	d.walkOn(look, func() {
+		if current := d.agents[agent.key]; offer.again && current != nil && d.serving() {
+			d.offerTo(current)
+		}
+		if err == nil { // a failed call's next try is retryLater's, which offers every agent
+			d.offerAnew(&slots) // before the runs: units hold their slots first
+		}
+		d.assignWaiting()
+	})
 }
 
 // handOutSteps hands the agent the units of the runs that do not go last, then, in a step of their
@@ -138,7 +153,7 @@ func (d *AgentDispatch) lastStep(slots *unitSlots) bool {
 	d.release(slots)
 	d.assignWaiting()
 	agent := slots.agent
-	if d.agents[agent.key] != agent || !slots.look.lets(agent.takesProject) || agent.freeSlots() == 0 {
+	if d.agents[agent.key] != agent || !slots.look.fresh() || !slots.look.lets(agent.takesProject) || agent.freeSlots() == 0 {
 		return false
 	}
 	slots.runs, slots.yields = slots.last, true

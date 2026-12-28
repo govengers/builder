@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -49,4 +50,29 @@ func TestBlockingProjectsAreThoseWithWorkOnItsWay(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An answer that could leave a project out counts as blocked: an agent restricted to that project
+// would be given work that goes last (design B174).
+func TestMoreProjectsWithWorkOnItsWayThanAreReadBlock(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	run := queuedRun(t, repositories)
+	// with the first project and its run, one more than are read at once
+	_, err := pool.Exec(t.Context(), `
+		WITH more AS (
+			INSERT INTO projects
+			SELECT (jsonb_populate_record(project, jsonb_build_object('id', gen_random_uuid(), 'name', 'p' || number))).*
+			FROM projects AS project, generate_series(1, 10000) AS number
+			RETURNING id
+		)
+		INSERT INTO runs
+		SELECT (jsonb_populate_record(run, jsonb_build_object('id', gen_random_uuid(), 'project_id', more.id))).*
+		FROM runs AS run, more
+		WHERE run.id = $1`, run.ID)
+	require.NoError(t, err)
+
+	_, err = repositories.Runs.BlockingProjects(t.Context(), time.Hour, time.Hour)
+
+	require.ErrorIs(t, err, model.ErrBlocked)
 }

@@ -29,15 +29,21 @@ const (
 	idlePass = time.Second
 )
 
-// idle is one look at the record: the projects with work on its way, and since when it is read.
+// idle is one look at the record: the projects with work on its way, since when it is read, and
+// the leading period it was read in.
 type idle struct {
 	blocking []string
 	since    time.Time
+	period   uint64
 }
 
-// lets says whether the look, while fresh, finds no work on its way of a project takes accepts.
+// fresh says whether a walk may still begin on the look. A walk asks once, when it begins: what it
+// decides while it runs does not turn with the clock.
+func (i *idle) fresh() bool { return i != nil && time.Since(i.since) < idleFresh }
+
+// lets says whether the look finds no work on its way of a project takes accepts.
 func (i *idle) lets(takes func(project string) bool) bool {
-	return i != nil && time.Since(i.since) < idleFresh && !slices.ContainsFunc(i.blocking, takes)
+	return i != nil && !slices.ContainsFunc(i.blocking, takes)
 }
 
 // lookAt reads what is on its way, bounded so that the answer is still fresh.
@@ -91,8 +97,9 @@ func (d *AgentDispatch) lastWaits() bool {
 	return slices.ContainsFunc(d.queue.waiting, func(run waitingRun) bool { return run.yields })
 }
 
-// lookLast reads the record while work that goes last waits and gives it out on what it read: the
-// other waiting runs first, and to each agent the units of other runs before those that go last.
+// lookLast reads the record while work that goes last waits and gives it out on what it read. The
+// agents are offered the units first, as at every assign: a queued run that goes last takes only
+// the slots no offer holds, and a call that holds them keeps the look for its end.
 func (d *AgentDispatch) lookLast(ctx context.Context) {
 	var err error
 	defer reportLook(d.emitter, &err)
@@ -109,19 +116,27 @@ func (d *AgentDispatch) lookLast(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	found.period = period
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if !d.owns(period) { // a look of a period before is dropped
-		return
-	}
-	d.idle = found
-	defer func() { d.idle = nil }()
-	d.assignWaiting()
-	d.offerUnits()
+	d.walkOn(found, func() {
+		d.offerUnits()
+		d.assignWaiting()
+	})
 }
 
-// mayTakeLast says whether the agent may be given work that goes last: only in a walk of a fresh
-// look that finds nothing on its way of a project it takes. The caller holds the mutex.
+// walkOn runs walk with the look, which may give out work that goes last where the look is fresh
+// and of the leading period that serves; else without one. The caller holds the mutex.
+func (d *AgentDispatch) walkOn(look *idle, walk func()) {
+	if look.fresh() && d.owns(look.period) {
+		d.idle = look
+		defer func() { d.idle = nil }()
+	}
+	walk()
+}
+
+// mayTakeLast says whether the agent may be given work that goes last: only in a walk of a look
+// that finds nothing on its way of a project it takes. The caller holds the mutex.
 func (d *AgentDispatch) mayTakeLast(agent *dispatchedAgent) bool {
 	return d.idle.lets(agent.takesProject)
 }

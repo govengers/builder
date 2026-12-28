@@ -515,3 +515,24 @@ func (d *Dispatcher) MarkNextRunningRead(mark func(context.Context) context.Cont
 		return read(ctx, agent)
 	}
 }
+
+// AroundLook runs before and after around every read of the record for work that goes last: what
+// after changes is in the record before the walk of that look writes. Set as the dispatch is made.
+func (d *AgentDispatch) AroundLook(before, after func()) {
+	read := d.blockingProjects
+	d.blockingProjects = func(ctx context.Context) ([]string, error) {
+		before()
+		blocking, err := read(ctx)
+		after()
+		return blocking, err
+	}
+}
+
+// FreeSlots gives every agent free slots without the walk a report of them brings.
+func (d *AgentDispatch) FreeSlots(free int) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	for _, agent := range d.agents {
+		agent.free = free
+	}
+}

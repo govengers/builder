@@ -1092,16 +1092,16 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	executing := d.executingByProject()
 	d.queue.yielding = d.yieldingByProject()
+	// chosen is the agent the walk found for a run it asked about, which the run is given to
+	chosen := map[uuid.UUID]*dispatchedAgent{}
 	routed := func(run *waitingRun) bool {
 		if run.yields && d.idle == nil || granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
 			return false
 		}
 		agent, until := d.route(run, routes)
+		chosen[run.run] = agent
 		if agent == nil {
-			run.waitedForImage = true
-			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
-				earliest = until
-			}
+			waitsFor(run, until, &earliest)
 		}
 		return agent != nil
 	}
@@ -1110,7 +1110,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		if !found {
 			break
 		}
-		agent, _ := d.route(&next, routes)
+		agent := chosen[next.run]
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
@@ -1207,7 +1207,9 @@ func (d *AgentDispatch) settleWrite(we *wideevent.Event, result assignResult) {
 	d.metrics.assignments.WithLabelValues(counted).Inc()
 	switch {
 	case outcome == assignBlocked:
+		// the work that came is served now: a walk without a look gives out none of the last
 		we.String("assign.outcome", outcome).Success()
+		d.assign()
 		return
 	case outcome == assignFailed && movedMeanwhile(err):
 		// The run moved, went, or its source ended it instead of its build: it never waits again,
@@ -1226,6 +1228,15 @@ func (d *AgentDispatch) settleWrite(we *wideevent.Event, result assignResult) {
 	}
 	we.String("assign.outcome", outcome).Success()
 	d.assign()
+}
+
+// waitsFor marks a run the walk found no agent for and brings earliest forward to until, when its
+// image wait ends. One that goes last and may not be taken now has waited for no image.
+func waitsFor(run *waitingRun, until time.Time, earliest *time.Time) {
+	run.waitedForImage = run.waitedForImage || !run.yields || !until.IsZero()
+	if !until.IsZero() && (earliest.IsZero() || until.Before(*earliest)) {
+		*earliest = until
+	}
 }
 
 // errOvertaken is of a period that is over: a write of it wrote nothing, a read of it does not count.
@@ -1276,9 +1287,10 @@ func (d *AgentDispatch) afterWrite(
 	}
 	switch {
 	case errors.Is(err, model.ErrBlocked):
-		// work came meanwhile: the run waits again, and no walk is asked for, which would only
-		// refuse it again; the next look tries it (B174)
-		d.queue.add(waiting)
+		// work came meanwhile: the run waits again, unless it ended, for the next look (B174)
+		if !ended {
+			d.queue.add(waiting)
+		}
 		d.mutex.Unlock()
 		return assignResult{outcome: assignBlocked}
 	case err != nil:

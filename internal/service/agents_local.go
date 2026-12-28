@@ -229,11 +229,13 @@ func (a *localAgents) Stop() { a.closeStarts() }
 func (a *localAgents) lookLast(ctx context.Context) {
 	var err error
 	defer reportLook(a.emitter, &err)
-	if !a.scheduler.lastWaits() {
+	waits, period := a.scheduler.lastWaits()
+	if !waits {
 		return
 	}
 	found, err := lookAt(ctx, a.blockingProjects)
 	if err == nil {
+		found.period = period
 		a.scheduler.startLast(found)
 	}
 }

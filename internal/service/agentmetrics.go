@@ -52,7 +52,7 @@ func newDispatchMetrics(registerer prometheus.Registerer, namespace string) (dis
 	metrics := dispatchMetrics{
 		assignments: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "assignments_total",
-			Help: "Assignments of runs to agents (design B83) by outcome: sent, in_welcome (its connection went first), ended_meanwhile, moved, failed.",
+			Help: "Assignments of runs to agents (design B83) by outcome: sent, in_welcome (its connection went first), ended_meanwhile, moved, blocked, failed.",
 		}, []string{"outcome"}),
 		lost: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "lost_total",

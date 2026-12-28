@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -79,7 +81,7 @@ func walk(dispatch *AgentDispatch, reached <-chan struct{}, look *idle, runs ...
 	return taken
 }
 
-// A run that goes last is given out only in a walk with a fresh look that finds nothing on its way
+// A run that goes last is given out only in a walk with a look that finds nothing on its way
 // of a project the agent takes (B174): none without a look, as after a failed call of the source,
 // none on an old one, none while other work of such a project is on its way, whether that waits for
 // its image, is still looked up in the cache, or is a part to come of a split run that runs.
@@ -90,12 +92,11 @@ func TestARunThatGoesLastNeedsAFreshLookThatFindsNothing(t *testing.T) {
 		projects []string // the agent's, every one when none
 		taken    int
 	}{
-		"no look":                             {taken: 0},
-		"nothing on its way":                  {look: later(), taken: 1},
-		"work of its own project":             {look: later("p"), taken: 0},
-		"work of another project it takes":    {look: later("other"), taken: 0},
-		"work of a project it does not take":  {look: later("other"), projects: []string{"p"}, taken: 1},
-		"a look begun longer than it is good": {look: func() *idle { return &idle{since: time.Now().Add(-idleFresh)} }, taken: 0},
+		"no look":                            {taken: 0},
+		"nothing on its way":                 {look: later(), taken: 1},
+		"work of its own project":            {look: later("p"), taken: 0},
+		"work of another project it takes":   {look: later("other"), taken: 0},
+		"work of a project it does not take": {look: later("other"), projects: []string{"p"}, taken: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -187,6 +188,10 @@ func TestALookThatDoesNotCountGivesOutNothing(t *testing.T) {
 	}{
 		"failed":   {read: func(*AgentDispatch) ([]string, error) { return nil, errors.New("the database is away") }, failures: 1},
 		"panicked": {read: func(*AgentDispatch) ([]string, error) { panic("boom") }, failures: 1},
+		"turned old": {read: func(*AgentDispatch) ([]string, error) {
+			time.Sleep(idleFresh + 100*time.Millisecond)
+			return nil, nil
+		}},
 		"of a period before": {read: func(dispatch *AgentDispatch) ([]string, error) {
 			dispatch.mutex.Lock()
 			defer dispatch.mutex.Unlock()
@@ -265,10 +270,15 @@ type waitingSource struct {
 	UnitsSource
 	asked  [][]uuid.UUID
 	failed error
+	// blocked, when set, runs before the answer.
+	blocked func()
 }
 
 func (s *waitingSource) Waiting(_ context.Context, runs []uuid.UUID) ([]model.WaitingUnits, error) {
 	s.asked = append(s.asked, runs)
+	if s.blocked != nil {
+		s.blocked()
+	}
 	return nil, s.failed
 }
 
@@ -286,11 +296,13 @@ func TestUnitsThatGoLastAreAskedForBehindAllOtherWork(t *testing.T) {
 		asked   [][]uuid.UUID
 		written []bool // whether each queued run was given out
 	}{
-		"others first":                       {look: later(), free: 2, asked: [][]uuid.UUID{{other}, {last}}},
-		"no look":                            {free: 2, asked: [][]uuid.UUID{{other}}},
-		"work on its way":                    {look: later("p"), free: 2, asked: [][]uuid.UUID{{other}}},
-		"a queued run takes the slot first":  {look: later(), free: 1, queued: []bool{false}, asked: [][]uuid.UUID{{other}}, written: []bool{true}},
-		"a failed call leaves last work out": {look: later(), free: 2, queued: []bool{true}, failed: errors.New("gone"), asked: [][]uuid.UUID{{other}}, written: []bool{false}},
+		"others first":                        {look: later(), free: 2, asked: [][]uuid.UUID{{other}, {last}}},
+		"no look":                             {free: 2, asked: [][]uuid.UUID{{other}}},
+		"work on its way":                     {look: later("p"), free: 2, asked: [][]uuid.UUID{{other}}},
+		"a look turned old":                   {look: func() *idle { return &idle{since: time.Now().Add(-idleFresh)} }, free: 2, asked: [][]uuid.UUID{{other}}},
+		"a refused call leaves last work out": {look: later(), free: 2, queued: []bool{true}, failed: model.ErrBlocked, asked: [][]uuid.UUID{{other}}, written: []bool{false}},
+		"a queued run takes the slot first":   {look: later(), free: 1, queued: []bool{false}, asked: [][]uuid.UUID{{other}}, written: []bool{true}},
+		"a failed call leaves last work out":  {look: later(), free: 2, queued: []bool{true}, failed: errors.New("gone"), asked: [][]uuid.UUID{{other}}, written: []bool{false}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -332,11 +344,179 @@ func TestTheServerStartsARunThatGoesLastOnlyOnALook(t *testing.T) {
 	scheduler.offer(last)
 	scheduler.startLast(freshLook("p"))
 	require.Empty(t, started)
-	require.True(t, scheduler.lastWaits())
+	waits, period := scheduler.lastWaits()
+	require.True(t, waits)
 	scheduler.offer(ordinary)
 	require.Equal(t, []uuid.UUID{ordinary.run}, started)
 
 	scheduler.startLast(freshLook())
 	require.Equal(t, []uuid.UUID{ordinary.run, last.run}, started)
-	require.False(t, scheduler.lastWaits())
+	waits, _ = scheduler.lastWaits()
+	require.False(t, waits)
+
+	later := waitingFor("p", true)
+	scheduler.Done(last.run)
+	scheduler.offer(later)
+	read := freshLook() // read before a pause, which it outlasts
+	read.period = period
+	scheduler.Pause(true)
+	scheduler.Pause(false)
+	scheduler.startLast(read)
+	require.Len(t, started, 2)
+
+	old := &idle{since: time.Now().Add(-idleFresh)}
+	_, old.period = scheduler.lastWaits()
+	scheduler.startLast(old)
+	require.Len(t, started, 2, "read too long ago")
+	scheduler.startLast(&idle{since: time.Now(), period: old.period})
+	require.Len(t, started, 3)
+}
+
+// A walk asks once whether its look is fresh, when it begins: a look that turns old while the walk
+// runs still gives out what it chose, and no run leaves the queue without an agent.
+func TestALookThatTurnsOldInItsWalkLosesNoRun(t *testing.T) {
+	t.Parallel()
+	dispatch, _, reached := newWalk(t, 1)
+	run := waitingFor("p", true)
+
+	require.Equal(t, 1, walk(dispatch, reached, &idle{since: time.Now().Add(-idleFresh)}, run))
+	require.True(t, dispatch.givenOut(run.run))
+}
+
+// A run that ended while its refused assignment was under way does not wait again.
+func TestARunThatEndedDuringARefusedAssignmentIsNotPutBack(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := newWalk(t, 1)
+	run := waitingFor("p", true)
+	dispatch.writing[run.run], dispatch.inflight[agent.key], agent.pending = run.writtenTo(agent), 1, 1
+	dispatch.ended[run.run] = true
+
+	dispatch.afterWrite(agent, run, dispatch.period, nil, model.ErrBlocked)
+
+	require.Empty(t, dispatch.queue.waiting)
+}
+
+// What a refused assignment leaves, the slot and the work that came, is walked at once.
+func TestARefusalIsFollowedByAWalkForTheOtherRuns(t *testing.T) {
+	t.Parallel()
+	dispatch, _, reached := newWalk(t, 1)
+	dispatch.metrics.assignments = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "assignments"}, []string{"outcome"})
+	ordinary := waitingFor("p", false)
+	dispatch.queue.add(ordinary)
+
+	dispatch.settleWrite(wideevent.Begin(dispatch.emitter, "run.assign"), assignResult{outcome: assignBlocked, failure: nil})
+
+	require.True(t, dispatch.givenOut(ordinary.run))
+	<-reached
+}
+
+// The units are offered before a queued run that goes last is given a slot.
+func TestUnitsAreOfferedBeforeAQueuedRunThatGoesLast(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := newWalk(t, 1)
+	asked, over := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	dispatch.source = &waitingSource{blocked: func() { close(asked); <-over; runtime.Goexit() }}
+	dispatch.attemptTimeout, dispatch.blockingProjects = time.Minute, func(context.Context) ([]string, error) { return nil, nil }
+	dispatch.hub = hubHolding(agent)
+	units := model.Run{ID: uuid.New(), ImageDigest: "sha256:known"}
+	dispatch.unitRuns[units.ID] = units
+	require.True(t, dispatch.mayTake(agent.key, units))
+	run := waitingFor("p", true)
+	dispatch.queue.add(run)
+
+	dispatch.lookLast(t.Context())
+	<-asked
+
+	require.False(t, dispatch.givenOut(run.run))
+}
+
+// A units offer longer than the time between two looks does not starve the units that go last:
+// the offer keeps the newest look for its end.
+func TestAPendingOfferKeepsTheLook(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := newWalk(t, 1)
+	dispatch.hub = hubHolding(agent)
+	ordinary, last := model.Run{ID: uuid.New(), ImageDigest: "sha256:known"}, model.Run{ID: uuid.New(), ImageDigest: "sha256:known", Last: true}
+	dispatch.unitRuns[ordinary.ID], dispatch.unitRuns[last.ID] = ordinary, last
+	asked, release := make(chan []uuid.UUID, 8), make(chan struct{})
+	var first sync.Once
+	source := &waitingSource{}
+	source.blocked = func() {
+		asked <- source.asked[len(source.asked)-1]
+		first.Do(func() { <-release })
+	}
+	dispatch.source, dispatch.attemptTimeout = source, time.Minute
+	dispatch.blockingProjects = func(context.Context) ([]string, error) { return nil, nil }
+
+	dispatch.mutex.Lock()
+	dispatch.offerTo(agent) // without a look: the ordinary units only
+	dispatch.mutex.Unlock()
+	next := func() []uuid.UUID {
+		select {
+		case runs := <-asked:
+			return runs
+		case <-time.After(5 * time.Second):
+			return nil
+		}
+	}
+	require.Equal(t, []uuid.UUID{ordinary.ID}, next())
+	dispatch.lookLast(t.Context())
+	close(release)
+
+	require.Equal(t, []uuid.UUID{ordinary.ID}, next())
+	require.Equal(t, []uuid.UUID{last.ID}, next())
+}
+
+// What a project executes of the units that go last counts among them, where those are shared.
+func TestUnitsThatGoLastCountWhatTheirProjectRunsOfThem(t *testing.T) {
+	t.Parallel()
+	busy, idler := uuid.New(), uuid.New()
+	units := []model.WaitingUnits{
+		{Project: busy, Units: 1, Since: lastStart},
+		{Project: idler, Units: 1, Since: lastStart.Add(time.Minute)},
+	}
+	queue := turns{yielding: map[uuid.UUID]int{busy: 1}, unitsLast: true}
+
+	shares, _ := queue.share(1, map[uuid.UUID]int{busy: 1}, units, func(*waitingRun) bool { return true })
+
+	require.Equal(t, map[uuid.UUID]int{idler: 1}, shares)
+}
+
+// A look in the server's own execution that a pause outlasted starts nothing.
+func TestAServerLookReadBeforeAPauseStartsNothing(t *testing.T) {
+	t.Parallel()
+	var started []uuid.UUID
+	scheduler, err := NewScheduler(&SchedulerOptions{Slots: 1, Start: func(run uuid.UUID) { started = append(started, run) }})
+	require.NoError(t, err)
+	scheduler.offer(waitingFor("p", true))
+	local := &localAgents{
+		scheduler: scheduler, emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}),
+		blockingProjects: func(context.Context) ([]string, error) {
+			scheduler.Pause(true)
+			scheduler.Pause(false)
+			return nil, nil
+		},
+	}
+
+	local.lookLast(t.Context())
+
+	require.Empty(t, started)
+}
+
+// The slots of a call that asks for the units that go last are shared with what their projects run
+// of them counted.
+func TestTheSlotsOfUnitsThatGoLastAreSharedByWhatRunsOfThem(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := newWalk(t, 1)
+	busy, idler := uuid.New(), uuid.New()
+	dispatch.running[uuid.New()] = dispatched{agent: agent.key, project: busy, yields: true}
+	slots := &unitSlots{agent: agent, yields: true, offered: map[uuid.UUID]int{}}
+
+	quota := dispatch.splitSlots(slots, []model.WaitingUnits{
+		{Project: busy, Units: 1, Since: lastStart},
+		{Project: idler, Units: 1, Since: lastStart.Add(time.Minute)},
+	})
+
+	require.Equal(t, map[uuid.UUID]int{idler: 1}, quota)
 }

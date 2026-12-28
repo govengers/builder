@@ -84,7 +84,7 @@ func (d *AgentDispatch) splitSlots(slots *unitSlots, waiting []model.WaitingUnit
 		runs := map[uuid.UUID]int{} // never nil: assignGranted takes any number then
 		if d.takes(agent) {
 			routes := d.imageRoutes()
-			d.queue.yielding = d.yieldingByProject()
+			d.queue.yielding, d.queue.unitsLast = d.yieldingByProject(), slots.yields
 			more, runs = d.queue.share(agent.freeSlots(), d.executingByProject(), without(waiting, quota), func(run *waitingRun) bool {
 				if run.yields || !d.mayGo(run) {
 					return false // those that go last have the walk of the look (lastidle.go)
