@@ -22,10 +22,13 @@ func TestHowLongWorkOnItsWayHoldsBackTheLast(t *testing.T) {
 		becomes string
 		blocks  bool
 	}{
-		"queued for 59 minutes":  {"queued_at = now() - interval '59 minutes'", true},
-		"queued for 61 minutes":  {"queued_at = now() - interval '61 minutes'", false},
-		"waiting for 9 minutes":  {"state = 'waiting', queued_at = NULL, created_at = now() - interval '9 minutes'", true},
-		"waiting for 11 minutes": {"state = 'waiting', queued_at = NULL, created_at = now() - interval '11 minutes'", false},
+		"queued for 59 minutes":    {"queued_at = now() - interval '59 minutes'", true},
+		"queued for 61 minutes":    {"queued_at = now() - interval '61 minutes'", false},
+		"units run for 23 hours":   {"state = 'running', command = NULL, units = '{}', started_at = now() - interval '23 hours'", true},
+		"units run for 25 hours":   {"state = 'running', command = NULL, units = '{}', started_at = now() - interval '25 hours'", false},
+		"split run for 61 minutes": {"state = 'running', command = NULL, parts = '[]', started_at = now() - interval '61 minutes'", false},
+		"waiting for 9 minutes":    {"state = 'waiting', queued_at = NULL, created_at = now() - interval '9 minutes'", true},
+		"waiting for 11 minutes":   {"state = 'waiting', queued_at = NULL, created_at = now() - interval '11 minutes'", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

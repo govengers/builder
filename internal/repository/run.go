@@ -313,11 +313,11 @@ func (r *RunRepository) MoveThen(ctx context.Context, id uuid.UUID, operation st
 const blockingProjectsBound = 10000
 
 // BlockingProjects answers the names of the projects with work on its way that holds back the work
-// that goes last (B174): queued, or running split or with units, for at most busy; waiting for its
-// source for at most waiting. In ctx's transaction, if it carries one.
-func (r *RunRepository) BlockingProjects(ctx context.Context, busy, waiting time.Duration) ([]string, error) {
+// that goes last (B174): queued or running split, for at most busy; running with units, for at most
+// units; waiting for its source for at most waiting. In ctx's transaction, if it carries one.
+func (r *RunRepository) BlockingProjects(ctx context.Context, busy, units, waiting time.Duration) ([]string, error) {
 	names, err := sqlc.New(r.transactions.database(ctx)).ListBlockingProjects(ctx, sqlc.ListBlockingProjectsParams{
-		BusySeconds: busy.Seconds(), WaitingSeconds: waiting.Seconds(), Maximum: blockingProjectsBound + 1,
+		BusySeconds: busy.Seconds(), UnitsSeconds: units.Seconds(), WaitingSeconds: waiting.Seconds(), Maximum: blockingProjectsBound + 1,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list the projects with work on its way: %w", mapError(err))

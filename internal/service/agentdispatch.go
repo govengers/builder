@@ -147,13 +147,10 @@ type AgentDispatch struct {
 	source  UnitsSource
 	// createAssignment writes a unit's new assignment in the source's transaction (ctx's).
 	createAssignment func(ctx context.Context, assignment model.Assignment) (*model.Assignment, error)
-	// blockingProjects reads what holds back the work that goes last, idleIn refuses it in a
-	// transaction (B174). idle is the look of the walk under way, nil outside one (lastidle.go).
+	// blockingProjects reads what holds back the work that goes last (B174); idle is the look of
+	// the walk under way, nil outside one (lastidle.go).
 	blockingProjects func(ctx context.Context) ([]string, error)
-	idleIn           func(ctx context.Context, takes func(project string) bool) error
 	idle             *idle
-	// offeredLast counts, of offered, the units of runs that go last.
-	offeredLast map[uuid.UUID]int
 	// takeAgain writes a given-up unit's assignment held again, in the same transaction (B143).
 	takeAgain func(ctx context.Context, taken model.Assignment) (*model.Assignment, error)
 	// endErrored ends a queued run no agent is given (RunService.EndQueued).
@@ -320,7 +317,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		finishOnAgent: options.RunService.FinishOnAgent,
 		finishUnit:    options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
-		blockingProjects: options.RunService.BlockingProjects, idleIn: options.RunService.Idle, createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
+		blockingProjects: options.RunService.BlockingProjects, createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
 		readAssignment:  options.RunService.AssignmentByID,
 		endedSince:      options.RunService.EndedOnAgentsSince,
 		endedUnitsSince: options.RunService.UnitAssignmentsEndedSince,

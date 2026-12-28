@@ -760,25 +760,33 @@ SELECT DISTINCT projects.name
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state IN ('waiting', 'queued', 'running') AND NOT runs.last_of_all
   AND (runs.state = 'queued' AND coalesce(runs.queued_at, runs.created_at) > now() - make_interval(secs => $1::double precision)
-    OR runs.state = 'running' AND (runs.parts IS NOT NULL OR runs.units IS NOT NULL)
+    OR runs.state = 'running' AND runs.parts IS NOT NULL
       AND coalesce(runs.started_at, runs.created_at) > now() - make_interval(secs => $1::double precision)
-    OR runs.state = 'waiting' AND runs.created_at > now() - make_interval(secs => $2::double precision))
+    OR runs.state = 'running' AND runs.units IS NOT NULL
+      AND coalesce(runs.started_at, runs.created_at) > now() - make_interval(secs => $2::double precision)
+    OR runs.state = 'waiting' AND runs.created_at > now() - make_interval(secs => $3::double precision))
 ORDER BY projects.name
-LIMIT $3
+LIMIT $4
 `
 
 type ListBlockingProjectsParams struct {
 	BusySeconds    float64
+	UnitsSeconds   float64
 	WaitingSeconds float64
 	Maximum        int32
 }
 
 // The projects with work on its way that holds back the work that goes last (design B174): a run
-// that does not go last and is queued, or runs and may still bring work (split or with units),
-// each for at most busy_seconds, or waits for its source, for at most waiting_seconds. Through
-// runs_open_state.
+// that does not go last and is queued or runs split, each for at most busy_seconds, runs with
+// units, for at most units_seconds after its start, or waits for its source, for at most
+// waiting_seconds. Through runs_open_state.
 func (q *Queries) ListBlockingProjects(ctx context.Context, arg ListBlockingProjectsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, listBlockingProjects, arg.BusySeconds, arg.WaitingSeconds, arg.Maximum)
+	rows, err := q.db.Query(ctx, listBlockingProjects,
+		arg.BusySeconds,
+		arg.UnitsSeconds,
+		arg.WaitingSeconds,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}

@@ -221,9 +221,19 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 		err = fmt.Errorf("%w (%w)", errRunLeft, err)
 	}
 	if err != nil {
-		return RequestedRun{}, err
+		return RequestedRun{}, sayingWhyNotLast(err)
 	}
 	return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+}
+
+// sayingWhyNotLast puts the server's reason for refusing to run last before its refusal, whose
+// text names no member.
+func sayingWhyNotLast(err error) error {
+	var refusal *client.Error
+	if errors.As(err, &refusal) && refusal.Fields["last"] != "" {
+		return fmt.Errorf("--last %s: %w", refusal.Fields["last"], err)
+	}
+	return err
 }
 
 // unknownToServer says whether the server refused a request for the member field alone, which it

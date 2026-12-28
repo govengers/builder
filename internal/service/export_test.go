@@ -527,12 +527,3 @@ func (d *AgentDispatch) AroundLook(before, after func()) {
 		return blocking, err
 	}
 }
-
-// FreeSlots gives every agent free slots without the walk a report of them brings.
-func (d *AgentDispatch) FreeSlots(free int) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	for _, agent := range d.agents {
-		agent.free = free
-	}
-}

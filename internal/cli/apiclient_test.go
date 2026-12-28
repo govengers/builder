@@ -1014,6 +1014,21 @@ func newAPIClient(t *testing.T, handler http.HandlerFunc) *cli.APIClient {
 	return apiClient
 }
 
+// Why the server refuses to run it last is in the error the caller is shown (B174).
+func TestAPIClientSaysWhyARunCannotGoLast(t *testing.T) {
+	t.Parallel()
+	apiClient := newAPIClient(t, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(writer, `{"code":"invalid_request","message":"invalid","fields":{"last":"cannot be used with recipe tests, which declares units"}}`)
+	})
+	request := checkRequest()
+	request.Last = true
+
+	_, err := apiClient.RequestRun(t.Context(), request)
+
+	require.ErrorContains(t, err, "--last cannot be used with recipe tests, which declares units")
+}
+
 // The server is asked to run it last, and a server of an earlier release, which does not know the
 // member, fails the request: it is never sent again without it (B174).
 func TestAPIClientAsksToGoLastAndNeverDropsIt(t *testing.T) {

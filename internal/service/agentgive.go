@@ -69,11 +69,6 @@ func (d *AgentDispatch) createUnit(ctx context.Context, agent *dispatchedAgent, 
 	if err := d.fitUnit(agent, next.Of); err != nil {
 		return model.Assignment{}, err
 	}
-	if next.Of.Last { // asked in the source's transaction, ctx's (B174)
-		if err := d.idleIn(ctx, d.takesOf(agent)); err != nil {
-			return model.Assignment{}, err
-		}
-	}
 	payload, err := payloadOf(next.Payload)
 	if err != nil {
 		return model.Assignment{}, err
@@ -208,7 +203,7 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		run, found = d.unitRuns[assignment.Run]
 	}
 	// A build and each unit occupy a slot: each counts for its run's project (B139).
-	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID, yields: run.Last}
+	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
 	d.running[assignment.ID] = owner
 	d.claimLog(assignment.ID, owner, assignment.Fence) // before its assign goes out (B128)
 	found = found && !d.over(assignment.Run)

@@ -549,15 +549,17 @@ UPDATE runs SET id = id WHERE id = @id AND state = 'queued';
 
 -- name: ListBlockingProjects :many
 -- The projects with work on its way that holds back the work that goes last (design B174): a run
--- that does not go last and is queued, or runs and may still bring work (split or with units),
--- each for at most busy_seconds, or waits for its source, for at most waiting_seconds. Through
--- runs_open_state.
+-- that does not go last and is queued or runs split, each for at most busy_seconds, runs with
+-- units, for at most units_seconds after its start, or waits for its source, for at most
+-- waiting_seconds. Through runs_open_state.
 SELECT DISTINCT projects.name
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state IN ('waiting', 'queued', 'running') AND NOT runs.last_of_all
   AND (runs.state = 'queued' AND coalesce(runs.queued_at, runs.created_at) > now() - make_interval(secs => @busy_seconds::double precision)
-    OR runs.state = 'running' AND (runs.parts IS NOT NULL OR runs.units IS NOT NULL)
+    OR runs.state = 'running' AND runs.parts IS NOT NULL
       AND coalesce(runs.started_at, runs.created_at) > now() - make_interval(secs => @busy_seconds::double precision)
+    OR runs.state = 'running' AND runs.units IS NOT NULL
+      AND coalesce(runs.started_at, runs.created_at) > now() - make_interval(secs => @units_seconds::double precision)
     OR runs.state = 'waiting' AND runs.created_at > now() - make_interval(secs => @waiting_seconds::double precision))
 ORDER BY projects.name
 LIMIT @maximum;

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"cmp"
 	"context"
 	"errors"
 
@@ -18,11 +17,7 @@ import (
 // unitOffer is a call of the source that runs for an agent; again: the agent was offered units
 // while it ran, so it is asked once more. Every event that may give it some offers it, and the call
 // may have read before that event.
-// look is the newest look at the record that offered the agent meanwhile (lastidle.go).
-type unitOffer struct {
-	again bool
-	look  *idle
-}
+type unitOffer struct{ again bool }
 
 // offerUnits offers every agent's free slots; the caller holds the mutex.
 func (d *AgentDispatch) offerUnits() {
@@ -41,26 +36,20 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	}
 	if offer := d.offering[agent.key]; offer != nil {
 		offer.again = true // though its slots are all held by the call
-		if d.idle != nil {
-			offer.look = d.idle
-		}
 		return
 	}
 	if !d.takes(agent) { // any agent that takes work: no route by image
 		return
 	}
-	runs, last := d.lastOf(d.takeableRuns(agent.key))
-	if !d.mayTakeLast(agent) {
-		last = nil
-	}
-	if len(runs) == 0 && len(last) == 0 {
+	runs := d.takeableRuns(agent.key)
+	if len(runs) == 0 {
 		return
 	}
 	free := agent.freeSlots()
 	d.offering[agent.key] = &unitOffer{}
 	agent.pending += free
 	d.inflight[agent.key]++
-	go d.nextUnits(d.leadingContext(), agent, unitSlots{free: free, runs: runs, last: last, look: d.idle, period: d.period})
+	go d.nextUnits(d.leadingContext(), agent, unitSlots{free: free, runs: runs, period: d.period})
 }
 
 // nextUnits takes the source's next units of the agent: each assignment is created in the source's
@@ -82,14 +71,12 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 		slots.reserved -= len(batch) // takeBatch gives each one's pending back
 		d.takeBatch(ctx, &slots, batch)
 	}
-	err := d.handOutSteps(ctx, &slots, take)
-	blocked := errors.Is(err, model.ErrBlocked)
-	if blocked { // work came meanwhile: the next look asks again (B174)
-		we.Bool("units.blocked", true)
-		err = nil
-	}
+	writing, release := d.hub.fence(ctx)
+	failed, err := d.handOut(writing, &slots, take)
+	release()
 	if err != nil {
 		we.Failure(err)
+		take(d.committed(ctx, failed))
 	}
 	we.Int("units.assigned", taken)
 	if err == nil {
@@ -107,59 +94,13 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 	}
 	offer := d.offering[agent.key]
 	delete(d.offering, agent.key) // only now: one call of an agent at a time, its sends included
-	look := cmp.Or(offer.look, slots.look)
-	if err != nil || blocked {
-		look = nil // work that goes last gets no slot of a call that failed or was refused
+	if current := d.agents[agent.key]; offer.again && current != nil && d.serving() {
+		d.offerTo(current)
 	}
-	d.walkOn(look, func() {
-		if current := d.agents[agent.key]; offer.again && current != nil && d.serving() {
-			d.offerTo(current)
-		}
-		if err == nil { // a failed call's next try is retryLater's, which offers every agent
-			d.offerAnew(&slots) // before the runs: units hold their slots first
-		}
-		d.assignWaiting()
-	})
-}
-
-// handOutSteps hands the agent the units of the runs that do not go last, then, in a step of their
-// own, those of the runs that do; what a failed step committed is taken too.
-func (d *AgentDispatch) handOutSteps(ctx context.Context, slots *unitSlots, take func([]model.Assignment)) error {
-	writing, release := d.hub.fence(ctx)
-	var failed []model.Assignment
-	var err error
-	if len(slots.runs) > 0 {
-		failed, err = d.handOut(writing, slots, take)
+	if err == nil { // a failed call's next try is retryLater's, which offers every agent
+		d.offerAnew(&slots) // before the runs: units hold their slots first
 	}
-	if err == nil && d.lastStep(slots) {
-		failed, err = d.handOut(writing, slots, take)
-	}
-	release()
-	if err != nil {
-		take(d.committed(ctx, failed))
-	}
-	return err
-}
-
-// lastStep turns a call to the units runs that go last, once the other units had the agent's
-// slots: the queued runs get theirs first, then what is left is theirs, while the call's look is
-// still fresh and finds nothing on its way. It says whether there is anything to ask for.
-func (d *AgentDispatch) lastStep(slots *unitSlots) bool {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	if len(slots.last) == 0 || !d.owns(slots.period) {
-		return false
-	}
-	d.release(slots)
 	d.assignWaiting()
-	agent := slots.agent
-	if d.agents[agent.key] != agent || !slots.look.fresh() || !slots.look.lets(agent.takesProject) || agent.freeSlots() == 0 {
-		return false
-	}
-	slots.runs, slots.yields = slots.last, true
-	slots.reserved = agent.freeSlots()
-	agent.pending += slots.reserved
-	return true
 }
 
 // takeBatch makes the units one call of the source committed the agent's and sends them, before

@@ -92,8 +92,6 @@ type turns struct {
 	// yielding counts, of what each project executes now, the runs that go last. The owner sets it
 	// with the counts it asks for a turn with.
 	yielding map[uuid.UUID]int
-	// unitsLast says that the units being shared go last.
-	unitsLast bool
 }
 
 // add puts a run among the waiting ones; the caller has seen it is not among them.
@@ -299,7 +297,7 @@ func (t *turns) atLimit(project uuid.UUID, count int) bool {
 func (t *turns) share(
 	free int, executing map[uuid.UUID]int, units []model.WaitingUnits, eligible func(*waitingRun) bool,
 ) (shares, granted map[uuid.UUID]int) {
-	runs := turns{waiting: slices.Clone(t.waiting), firsts: t.firsts, red: t.red, limits: t.limits, yielding: maps.Clone(t.yielding), unitsLast: t.unitsLast}
+	runs := turns{waiting: slices.Clone(t.waiting), firsts: t.firsts, red: t.red, limits: t.limits, yielding: maps.Clone(t.yielding)}
 	running, left := maps.Clone(executing), slices.Clone(units)
 	if running == nil {
 		running = map[uuid.UUID]int{}
@@ -350,10 +348,7 @@ func (t *turns) due(running map[uuid.UUID]int, units []model.WaitingUnits, eligi
 	due := slot{run: -1, units: -1}
 	withUnits := map[uuid.UUID]bool{}
 	for index, waiting := range units {
-		count := running[waiting.Project]
-		if !t.unitsLast { // what goes last costs no turn among the other work, and counts among its own
-			count -= t.yielding[waiting.Project]
-		}
+		count := running[waiting.Project] - t.yielding[waiting.Project] // what goes last costs no turn
 		// each project stands once: with the units of it that rank first
 		if index != leadingUnits(units, waiting.Project) || t.atLimit(waiting.Project, running[waiting.Project]) {
 			continue

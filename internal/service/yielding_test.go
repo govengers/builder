@@ -1,6 +1,8 @@
 package service_test
 
 import (
+	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -37,6 +39,34 @@ func TestARunCannotGoFirstAndLast(t *testing.T) {
 	var refusal *client.Error
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, map[string]string{"last": "cannot be combined with first"}, refusal.Fields)
+}
+
+// A units run cannot go last: the request is refused, also where the recipe declares units only
+// since it was last asked for, and a units run asked for is not turned into one by a repeat.
+func TestAUnitsRunCannotGoLast(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentUnits: &planOf{units: 1}})
+	_, commit := project(t, application)
+	admin := application.Client(t, testapplication.AdminKey)
+	requestLast(t, application, "builder", commit) // as a command recipe it may
+	recipes := []api.Recipe{{Name: "check", Units: &api.RecipeUnits{Kind: "go", Packages: []string{"./..."}}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}}
+	_, err := admin.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: recipes}, nil)
+	require.NoError(t, err)
+	requestID := uuid.New()
+	request := api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit, RequestID: &requestID}
+
+	_, refused := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit, Last: new(true)}, nil)
+	_, err = admin.RequestRun(t.Context(), request, nil)
+	require.NoError(t, err)
+	request.Last = new(true)
+	_, repeated := admin.RequestRun(t.Context(), request, nil)
+
+	var refusal *client.Error
+	require.ErrorAs(t, refused, &refusal)
+	require.Equal(t, http.StatusBadRequest, refusal.Status)
+	require.Equal(t, map[string]string{"last": "cannot be used with recipe check, which declares units"}, refusal.Fields)
+	require.ErrorAs(t, repeated, &refusal)
+	require.Equal(t, http.StatusConflict, refusal.Status)
 }
 
 // A run that goes last waits for a run requested after it, on the agents' dispatch, which is
@@ -174,54 +204,6 @@ func TestEveryPartOfARunThatGoesLastGoesLast(t *testing.T) {
 	}
 }
 
-// Units of a run that goes last wait while other work is on its way of a project their agent
-// takes, although slots are free and nothing else could use them, and the run is not ended for it.
-func TestUnitsThatGoLastWaitForWorkOnItsWay(t *testing.T) {
-	t.Parallel()
-	plan := &planOf{units: 2}
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentUnits: plan})
-	_, key := application.IssueAgentKey(t, "agent-1")
-	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	agent.Hello(testapplication.NewHello())
-	agent.Capacity(4, 0, 0)
-	projectID, commit := project(t, application)
-	holdsImage(agent, projectID)
-	_, otherCommit := seededSecondProject(t, application)
-	run := requestLast(t, application, "builder", commit)
-	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET command = NULL, units = $2 WHERE id = $1", run, unitsDeclaration)
-	require.NoError(t, err)
-	agent.Capacity(4, 4, 0)
-	var build protocol.Assign
-	agent.Read(protocol.TypeAssign, &build)
-	agent.Capacity(4, 0, build.Seq)
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: new(0)}})
-	var built protocol.Settled
-	agent.Read(protocol.TypeSettled, &built)
-	limit := 1
-	_, err = application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(),
-		apiclient.UpdateProjectParameters{Name: "other"}, api.UpdateProjectRequest{MaximumRunning: &limit}, nil)
-	require.NoError(t, err)
-	requestOther(t, application, otherCommit)
-	blocker := requestOther(t, application, otherCommit) // its project runs no further one
-	handed := func() int {
-		plan.mutex.Lock()
-		defer plan.mutex.Unlock()
-		return plan.handed
-	}
-
-	agent.Capacity(4, 4, build.Seq)
-
-	testwait.Never(t, func() bool {
-		recorded, err := application.Runs.ByID(t.Context(), run)
-		return err != nil || recorded.State != model.RunStateRunning || handed() > 0
-	}, 3*time.Second, 50*time.Millisecond)
-
-	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET queued_at = now() - interval '2 hours' WHERE id = $1", blocker)
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool { return handed() == 2 }, testapplication.AwaitDeadline, 50*time.Millisecond)
-}
-
 // An ordinary run that waits for the agent with its image holds back the last work from the free
 // agent without it.
 func TestARunThatGoesLastTakesNoSlotFromARunWaitingForItsImage(t *testing.T) {
@@ -276,4 +258,71 @@ func TestARunThatGoesLastWaitsForTheClosingPartOfASplitRun(t *testing.T) {
 	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: closing.Assignment, Fence: closing.Fence})
 	agent.Capacity(2, 2, closing.Seq)
 	agent.assigned(t, yielding)
+}
+
+// A run of many parts that goes last runs beside ordinary runs that come in its middle: its parts
+// that have not started wait, the ordinary runs get the next places that come free, and afterwards
+// it goes on to a green verdict (B174).
+func TestOrdinaryRunsPassTheWaitingPartsOfARunThatGoesLast(t *testing.T) {
+	t.Parallel()
+	const slots, partRuns = 3, 19
+	parts := []api.RecipePart{{Name: "build", Outputs: []string{"sandbox/test"}}}
+	for _, name := range []string{"lint", "unit", "rest", "takeover", "ui", "generated", "docs", "race"} {
+		parts = append(parts, api.RecipePart{Name: name})
+	}
+	parts = append(parts, api.RecipePart{Name: "service", Shards: new(10), Needs: []string{"build"}})
+	application := onAgents(t)
+	_, commit := splitProject(t, application, parts...)
+	_, otherCommit := seededSecondProject(t, application)
+	agent := agentWithSlots(t, application, "agent-1", slots)
+	held, started, seen := []protocol.Assign{}, 0, int64(0)
+	take := func() protocol.Assign {
+		var assign protocol.Assign
+		agent.Read(protocol.TypeAssign, &assign)
+		held, seen = append(held, assign), assign.Seq
+		return assign
+	}
+	end := func(position int) {
+		assign := held[position]
+		finishWhole(agent, assign, "green", 0)
+		agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence})
+		held = slices.Delete(held, position, position+1)
+		agent.Capacity(slots, slots-len(held), seen)
+	}
+	split := requestLast(t, application, "builder", commit)
+	for range slots { // the build and the two parts declared next
+		take()
+	}
+	started = slots
+	build := partsOfRun(t, application, split)["build"].ID // the three writes send in any order
+	position := slices.IndexFunc(held, func(assign protocol.Assign) bool { return assign.Assignment == build })
+	require.NotEqual(t, -1, position, "the build is among the first")
+	held[0], held[position] = held[position], held[0]
+	ordinary := []uuid.UUID{requestOther(t, application, otherCommit), requestOther(t, application, otherCommit)}
+
+	for _, run := range ordinary { // one of the two other parts ends, then the other
+		end(1)
+		require.Equal(t, run, take().Assignment)
+	}
+	waiting := 0
+	for _, part := range partsOfRun(t, application, split) {
+		if part.State == model.RunStateQueued {
+			waiting++
+		}
+	}
+	require.Equal(t, len(parts)-1-slots, waiting, "the parts that need no build have not started")
+
+	keepFile(t, application, held[0].Assignment, "sandbox/test")
+	for started < partRuns || len(held) > 0 {
+		if started < partRuns && len(held) < slots {
+			require.NotContains(t, ordinary, take().Assignment)
+			started++
+			continue
+		}
+		end(0)
+	}
+
+	finished := awaitRun(t, application, split, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Len(t, partsOfRun(t, application, split), partRuns)
 }

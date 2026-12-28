@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -9,25 +8,6 @@ import (
 
 	"github.com/govengers/builder/internal/model"
 )
-
-// A unit of a run that goes last is written only while nothing is on its way, asked in the
-// source's transaction.
-func TestAUnitThatGoesLastIsRefusedWhileWorkIsOnItsWay(t *testing.T) {
-	t.Parallel()
-	written := 0
-	dispatch := &AgentDispatch{logs: newLogs(t), copies: map[uuid.UUID]*runCopy{}, createAssignment: func(_ context.Context, assignment model.Assignment) (*model.Assignment, error) {
-		written++
-		return &assignment, nil
-	}}
-	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), session: uuid.New()}
-	dispatch.idleIn = func(context.Context, func(string) bool) error { return model.ErrBlocked }
-	unit := model.Run{Last: true}
-
-	_, err := dispatch.createUnit(t.Context(), agent, NewAssignment{Of: unit, Run: unit.ID, Unit: "a", Attempt: 1})
-
-	require.ErrorIs(t, err, model.ErrBlocked)
-	require.Zero(t, written)
-}
 
 // The same of a part that goes last which the agent already runs.
 func TestARunningNeededPartThatGoesLastPushesNoOrdinaryRunAway(t *testing.T) {

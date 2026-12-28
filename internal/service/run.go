@@ -256,6 +256,9 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
+		if run.Last && recipe.Units != nil { // its units' offers and the runs that go last would starve each other (B174)
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"last": fmt.Sprintf("cannot be used with recipe %s, which declares units", recipe.Name)}}
+		}
 		if reason := s.unrunnable(recipe); reason != "" {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("recipe %s %s", recipe.Name, reason)}}
 		}
@@ -915,7 +918,7 @@ func (s *RunService) Idle(ctx context.Context, takes func(project string) bool) 
 
 // BlockingProjects answers the projects with work on its way (B174).
 func (s *RunService) BlockingProjects(ctx context.Context) ([]string, error) {
-	return s.runs.BlockingProjects(ctx, blocksWhileBusy, blocksWhileWaiting)
+	return s.runs.BlockingProjects(ctx, blocksWhileBusy, blocksWhileUnits, blocksWhileWaiting)
 }
 
 // workspaceCommit is the commit a run's workspace sits at (B67, B74): P(T) of a pushed snapshot's

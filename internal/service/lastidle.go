@@ -13,13 +13,16 @@ import (
 
 // Work that goes last (B174) is given out only while no other work is on its way: no run of a
 // project the agent takes that does not go last is queued, runs split or with units, or waits for
-// its source. Nothing is counted and no place is kept free. Other work never waits for this look:
+// its source. A run that goes last is no units run (refused at the request). Nothing is counted and no place is kept free. Other work never waits for this look:
 // its walks give out none of the last work, and the look, once a second while some waits, reads
 // the record outside the mutex and then walks with what it read, once.
 const (
-	// blocksWhileBusy bounds how long a queued, split or units run holds the last work back: a
-	// queued run has no deadline, and one no agent can take stays queued for ever (B158).
+	// blocksWhileBusy bounds how long a queued or split run holds the last work back: a queued run
+	// has no deadline, and one no agent can take stays queued for ever (B158).
 	blocksWhileBusy = time.Hour
+	// blocksWhileUnits bounds the same of a running units run: its units are offered all along, and
+	// a run that goes last would take the slots between two of its offers.
+	blocksWhileUnits = 24 * time.Hour
 	// blocksWhileWaiting bounds the same of a run that still waits for its source.
 	blocksWhileWaiting = 10 * time.Minute
 	// idleFresh is how old the look at the record may be, counted from before the read, when work
@@ -86,20 +89,14 @@ func watchIdle(ctx context.Context, look func(context.Context)) {
 	}
 }
 
-// lastWaits says whether a queued run that goes last or a units run that does waits; the caller
-// holds the mutex.
+// lastWaits says whether a queued run that goes last waits; the caller holds the mutex.
 func (d *AgentDispatch) lastWaits() bool {
-	for _, run := range d.unitRuns {
-		if run.Last {
-			return true
-		}
-	}
 	return slices.ContainsFunc(d.queue.waiting, func(run waitingRun) bool { return run.yields })
 }
 
-// lookLast reads the record while work that goes last waits and gives it out on what it read. The
-// agents are offered the units first, as at every assign: a queued run that goes last takes only
-// the slots no offer holds, and a call that holds them keeps the look for its end.
+// lookLast reads the record while work that goes last waits and walks the queue with what it read,
+// which gives that work out where nothing is on its way. The walk has the look only while it is
+// fresh and of the leading period that serves.
 func (d *AgentDispatch) lookLast(ctx context.Context) {
 	var err error
 	defer reportLook(d.emitter, &err)
@@ -116,23 +113,13 @@ func (d *AgentDispatch) lookLast(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	found.period = period
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	d.walkOn(found, func() {
-		d.offerUnits()
-		d.assignWaiting()
-	})
-}
-
-// walkOn runs walk with the look, which may give out work that goes last where the look is fresh
-// and of the leading period that serves; else without one. The caller holds the mutex.
-func (d *AgentDispatch) walkOn(look *idle, walk func()) {
-	if look.fresh() && d.owns(look.period) {
-		d.idle = look
+	if found.fresh() && d.owns(period) {
+		d.idle = found
 		defer func() { d.idle = nil }()
 	}
-	walk()
+	d.assignWaiting()
 }
 
 // mayTakeLast says whether the agent may be given work that goes last: only in a walk of a look
@@ -150,9 +137,6 @@ func (d *AgentDispatch) yieldingByProject() map[uuid.UUID]int {
 			yielding[held.project]++
 		}
 	}
-	for project, count := range d.offeredLast {
-		yielding[project] += count
-	}
 	for id, written := range d.writing {
 		if written.found != nil && written.found.Assignment != nil {
 			id = written.found.Assignment.ID
@@ -162,18 +146,4 @@ func (d *AgentDispatch) yieldingByProject() map[uuid.UUID]int {
 		}
 	}
 	return yielding
-}
-
-// lastOf splits the units runs an agent may take into the others and those that go last; the
-// caller holds the mutex.
-func (d *AgentDispatch) lastOf(runs map[uuid.UUID]bool) (others, last map[uuid.UUID]bool) {
-	others, last = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
-	for id := range runs {
-		if d.unitRuns[id].Last {
-			last[id] = true
-		} else {
-			others[id] = true
-		}
-	}
-	return others, last
 }
