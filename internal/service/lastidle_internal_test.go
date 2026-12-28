@@ -269,6 +269,34 @@ func TestARunThatGoesLastUsesNoPlaceOfAWaitingRunsProject(t *testing.T) {
 	}
 }
 
+// What a walk of a look does under the mutex for the ordinary runs grows with them and with their
+// agents, not with their product, nor with the runs that go last it gives out.
+func TestTheWalkOfALookAsksOnceForEachOrdinaryRun(t *testing.T) {
+	t.Parallel()
+	const ordinary, agents = 50, 4
+	dispatch, first, reached := newWalk(t, 1)
+	first.scope = model.NewAgentScope(nil, model.AgentProjects([]string{"p"}))
+	runs := []waitingRun{}
+	for range agents - 1 {
+		addAgent(dispatch, first, 1, "p")
+	}
+	for range agents {
+		addAgent(dispatch, first, 1, "q")
+		runs = append(runs, waitingFor("q", true))
+	}
+	project := uuid.New()
+	for range ordinary {
+		run := waitingFor("p", false)
+		run.project = project
+		runs = append(runs, run)
+	}
+	look := freshLook()
+
+	require.Equal(t, agents, walk(dispatch, reached, look, runs...))
+
+	require.LessOrEqual(t, look.questions, ordinary+agents)
+}
+
 // A look that fails, panics or was read in a leading period before gives out nothing that goes last.
 func TestALookThatDoesNotCountGivesOutNothing(t *testing.T) {
 	t.Parallel()
