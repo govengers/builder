@@ -295,11 +295,12 @@ func connect(t *testing.T, url string) *pgx.Conn {
 }
 
 // terminateLockSession ends the leader's lock session from the database's side, as its loss does.
+// With standbys that session's name ends in the lock role.
 func terminateLockSession(t *testing.T, connection *pgx.Conn, leader *leadership.Leader) {
 	t.Helper()
 	var ended bool
 	require.NoError(t, connection.QueryRow(t.Context(), `SELECT pg_terminate_backend(a.pid, 5000) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-		WHERE a.application_name = $1 AND l.locktype = 'advisory' AND l.granted
+		WHERE a.application_name IN ($1, $1 || ':k') AND l.locktype = 'advisory' AND l.granted
 		  AND l.classid = ($2::bigint >> 32)::oid AND l.objid = ($2::bigint & 4294967295)::oid`,
 		leader.ApplicationName(), leadership.LockKey).Scan(&ended))
 	require.True(t, ended)
