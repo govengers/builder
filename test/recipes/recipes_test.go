@@ -87,8 +87,9 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 			require.Equal(t, "\n", body(t, string(justfile), "lint"), "a command of lint itself runs in no part")
 			checks = append(checks, "lint")
 			checks = append(checks, slices.DeleteFunc(run, func(recipe string) bool { return slices.Contains(dependencies["lint"], recipe) })...)
-		case "part-takeover":
-			checks = append(checks, dependencies[name]...)
+		case "part-takeover": // test-takeover, its server built without the count of what it covers
+			require.Contains(t, body(t, string(justfile), name), `E2E_COVER= "{{just_executable()}}" test-takeover`+"\n")
+			checks = append(checks, "test-takeover")
 		case "part-ui": // on the browser image: test-typescript, and the journeys, which check-sandbox cannot run
 			requireUIPartRunsTestTypescriptAndTheJourneys(t, string(justfile), dependencies)
 			checks = append(checks, "test-typescript")

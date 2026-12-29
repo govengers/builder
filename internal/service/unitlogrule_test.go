@@ -135,13 +135,20 @@ func TestAnOwedLogWithoutASignalCompletesAfterTheNextListing(t *testing.T) {
 	require.Contains(t, string(log), "--unit example.com/shop/b\n", "the line names where the whole log is")
 }
 
-// A read that fails is no answer: nothing is cut, settled or marked from what could not be read,
-// and the log completes with the same bytes once it can.
-func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
-	t.Parallel()
-	if os.Geteuid() == 0 {
-		t.Skip("root reads a file whatever its mode")
-	}
+// refusedRead is one case's own units run, its build ended green and its units decided, with the
+// log the record makes of it and the ways to refuse a read of it.
+type refusedRead struct {
+	setup     ruled
+	directory string
+	expected  []byte
+	// afresh puts the log back to nothing written, owed
+	afresh func()
+	// partly leaves the log as a server that stopped where a write holds part left it
+	partly func(part string)
+}
+
+func newRefusedRead(t *testing.T) refusedRead {
+	t.Helper()
 	setup := newRuled(t)
 	setup.endBuild(t, buildOutput, "green", 0)
 	setup.decideAndFinish(t)
@@ -175,94 +182,118 @@ func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorIs(t, once.Settle(t.Context(), setup.run), disk)
 	}
-	sizes := func() map[string]int64 {
-		found := map[string]int64{}
-		for _, name := range []string{"log"} {
-			information, err := os.Stat(filepath.Join(directory, name))
-			if !errors.Is(err, fs.ErrNotExist) {
-				require.NoError(t, err)
-				found[name] = information.Size()
-			}
-		}
-		return found
+	return refusedRead{setup: setup, directory: directory, expected: expected, afresh: afresh, partly: partly}
+}
+
+// sizes is the size of the run's log, if there is one.
+func (r refusedRead) sizes(t *testing.T) map[string]int64 {
+	t.Helper()
+	found := map[string]int64{}
+	information, err := os.Stat(filepath.Join(r.directory, "log"))
+	if !errors.Is(err, fs.ErrNotExist) {
+		require.NoError(t, err)
+		found["log"] = information.Size()
 	}
-	unreadable := func(path string) (restore func()) {
-		require.NoError(t, os.Chmod(path, 0))
-		return func() { require.NoError(t, os.Chmod(path, 0o600)) }
+	return found
+}
+
+// unreadable takes every permission off path, and gives them back.
+func unreadable(t *testing.T, path string) (restore func()) {
+	t.Helper()
+	require.NoError(t, os.Chmod(path, 0))
+	return func() { require.NoError(t, os.Chmod(path, 0o600)) }
+}
+
+// hidden renames table away, and back.
+func (r refusedRead) hidden(t *testing.T, table string) (restore func()) {
+	t.Helper()
+	rename := func(from, to string) {
+		_, err := r.setup.application.Pool.Exec(t.Context(), "ALTER TABLE "+from+" RENAME TO "+to)
+		require.NoError(t, err)
 	}
-	hidden := func(table string) func() func() {
-		rename := func(from, to string) {
-			_, err := application.Pool.Exec(t.Context(), "ALTER TABLE "+from+" RENAME TO "+to)
+	rename(table, table+"_gone")
+	return func() { rename(table+"_gone", table) }
+}
+
+// counted refuses each read of the table and counts it (a sequence's number stays taken when
+// its statement fails), and gives the table back only after the third: the writer keeps trying
+// for as long as the read is refused, which its events say no more of after the first failure.
+func (r refusedRead) counted(t *testing.T, table string) (restore func()) {
+	t.Helper()
+	execute := func(statements ...string) {
+		for _, statement := range statements {
+			_, err := r.setup.application.Pool.Exec(t.Context(), statement)
 			require.NoError(t, err)
 		}
-		return func() func() {
-			rename(table, table+"_gone")
-			return func() { rename(table+"_gone", table) }
-		}
 	}
-	// counted refuses each read of the table and counts it (a sequence's number stays taken when
-	// its statement fails), and gives the table back only after the third: the writer keeps trying
-	// for as long as the read is refused, which its events say no more of after the first failure.
-	counted := func(table string) func() func() {
-		execute := func(statements ...string) {
-			for _, statement := range statements {
-				_, err := application.Pool.Exec(t.Context(), statement)
-				require.NoError(t, err)
-			}
-		}
-		return func() func() {
-			execute("ALTER TABLE "+table+" RENAME TO "+table+"_gone", "CREATE SEQUENCE looks",
-				"CREATE VIEW "+table+" AS SELECT * FROM "+table+"_gone WHERE 1 / (nextval('looks') * 0) = 1")
-			return func() {
-				require.Eventually(t, func() bool {
-					var looks int
-					err := application.Pool.QueryRow(t.Context(), "SELECT last_value FROM looks WHERE is_called").Scan(&looks)
-					return err == nil && looks >= 3
-				}, testapplication.AwaitDeadline, 5*time.Millisecond, "the writer gave up on %s while it could not be read", table)
-				execute("DROP VIEW "+table, "DROP SEQUENCE looks", "ALTER TABLE "+table+"_gone RENAME TO "+table)
-			}
-		}
+	execute("ALTER TABLE "+table+" RENAME TO "+table+"_gone", "CREATE SEQUENCE looks",
+		"CREATE VIEW "+table+" AS SELECT * FROM "+table+"_gone WHERE 1 / (nextval('looks') * 0) = 1")
+	return func() {
+		require.Eventually(t, func() bool {
+			var looks int
+			err := r.setup.application.Pool.QueryRow(t.Context(), "SELECT last_value FROM looks WHERE is_called").Scan(&looks)
+			return err == nil && looks >= 3
+		}, testapplication.AwaitDeadline, 5*time.Millisecond, "the writer gave up on %s while it could not be read", table)
+		execute("DROP VIEW "+table, "DROP SEQUENCE looks", "ALTER TABLE "+table+"_gone RENAME TO "+table)
 	}
-	build := application.Execution.Logs.Path(setup.build.Assignment)
+}
+
+// A read that fails is no answer: nothing is cut, settled or marked from what could not be read,
+// and the log completes with the same bytes once it can. Each case is a run and a database
+// of its own: they run beside each other.
+func TestARefusedReadLosesNothingOfAnOwedLog(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
+	}
 	cases := []struct {
 		name string
 		// fresh begins with an empty log: the build's is read only before the units' lines
 		fresh  bool
-		refuse func() (restore func())
+		refuse func(t *testing.T, reading refusedRead) (restore func())
 	}{
-		{name: "the run's log", refuse: func() func() { return unreadable(filepath.Join(directory, "log")) }},
-		{name: "the build's log", fresh: true, refuse: func() func() { return unreadable(build) }},
-		{name: "the owed logs", refuse: hidden("run_unit_logs")},
-		{name: "the runs", refuse: hidden("runs")},
-		{name: "the assignments", refuse: hidden("assignments")},
-		{name: "the units", refuse: counted("run_units")},
-		{name: "the lines written", refuse: hidden("run_unit_lines")},
+		{name: "the run's log", refuse: func(t *testing.T, reading refusedRead) func() {
+			return unreadable(t, filepath.Join(reading.directory, "log"))
+		}},
+		{name: "the build's log", fresh: true, refuse: func(t *testing.T, reading refusedRead) func() {
+			return unreadable(t, reading.setup.application.Execution.Logs.Path(reading.setup.build.Assignment))
+		}},
+		{name: "the owed logs", refuse: func(t *testing.T, reading refusedRead) func() { return reading.hidden(t, "run_unit_logs") }},
+		{name: "the runs", refuse: func(t *testing.T, reading refusedRead) func() { return reading.hidden(t, "runs") }},
+		{name: "the assignments", refuse: func(t *testing.T, reading refusedRead) func() { return reading.hidden(t, "assignments") }},
+		{name: "the units", refuse: func(t *testing.T, reading refusedRead) func() { return reading.counted(t, "run_units") }},
+		{name: "the lines written", refuse: func(t *testing.T, reading refusedRead) func() { return reading.hidden(t, "run_unit_lines") }},
 	}
 	for _, refused := range cases {
-		afresh()
-		if !refused.fresh {
-			partly("shop/b")
-		}
-		before := sizes()
-		restore := refused.refuse()
-		met := refusals(application.Events)
-		logs, _, stop := setup.watching(t, runlog.Options{})
-		// A writer says a failure at its end, and then not again for a while: the first look's is the
-		// one there is to wait for.
-		require.Eventually(t, func() bool { return refusals(application.Events) > met }, testapplication.AwaitDeadline, 5*time.Millisecond,
-			"%s: no look met the refusal", refused.name)
-		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the ladder's first rung meets the refusal too, and says nothing
-		during := sizes()
-		restore()
-		require.True(t, setup.owed(t), "%s: settled while it could not be read", refused.name)
-		for name, size := range before {
-			require.GreaterOrEqual(t, during[name], size, "%s: %s was cut", refused.name, name)
-		}
-		setup.completes(t)
-		stop()
-		log, err := os.ReadFile(logs.Path(setup.run))
-		require.NoError(t, err)
-		require.Equal(t, string(expected), string(log), refused.name)
+		t.Run(refused.name, func(t *testing.T) {
+			t.Parallel()
+			reading := newRefusedRead(t)
+			setup, application := reading.setup, reading.setup.application
+			reading.afresh()
+			if !refused.fresh {
+				reading.partly("shop/b")
+			}
+			before := reading.sizes(t)
+			restore := refused.refuse(t, reading)
+			met := refusals(application.Events)
+			logs, _, stop := setup.watching(t, runlog.Options{})
+			// A writer says a failure at its end, and then not again for a while: the first look's is the
+			// one there is to wait for.
+			require.Eventually(t, func() bool { return refusals(application.Events) > met }, testapplication.AwaitDeadline, 5*time.Millisecond,
+				"%s: no look met the refusal", refused.name)
+			time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the ladder's first rung meets the refusal too, and says nothing
+			during := reading.sizes(t)
+			restore()
+			require.True(t, setup.owed(t), "%s: settled while it could not be read", refused.name)
+			for name, size := range before {
+				require.GreaterOrEqual(t, during[name], size, "%s: %s was cut", refused.name, name)
+			}
+			setup.completes(t)
+			stop()
+			log, err := os.ReadFile(logs.Path(setup.run))
+			require.NoError(t, err)
+			require.Equal(t, string(reading.expected), string(log), refused.name)
+		})
 	}
 }
 

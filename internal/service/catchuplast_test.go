@@ -203,37 +203,60 @@ func TestAHangingBaseCommitLosesNoRun(t *testing.T) {
 	}
 }
 
-// A listing of more than 4 MiB of refs is read to its end: the pin of an ended run among them
-// still gives the run that leans on it its base.
+// A listing of more than 4 MiB of refs is read to its end. The catch-up's and housekeeping's list
+// the same refs with lines of different lengths, so each has as many as its own listing needs.
 func TestAListingBeyondTheCapturedBoundLosesNoRef(t *testing.T) {
 	t.Parallel()
-	kept, first, second := twoDependent(t)
-	_, err := kept.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: first.ID}, nil)
-	require.NoError(t, err)
-	_, err = kept.record.SweepPushedPacks(t.Context(), time.Now().Add(time.Hour))
-	require.NoError(t, err)
-	kept.requireNoPack(t, first.ID)
-	kept.loseRepository(t)
-	remote := kept.application.Execution.Remote
-	require.NoError(t, remote.Ensure(t.Context(), kept.project))
-	path := remote.Path(kept.project)
-	kept.caller.Git("push", "--quiet", path, first.Commit+":refs/pins/"+first.ID.String())
-	kept.caller.Write("main.go", "package main // independent\n")
-	other := kept.snapshot(t, "")
-	kept.caller.Git("push", "--quiet", path, other+":refs/heads/seed")
+	// The pin of an ended run, listed behind the accepted refs, still gives the run that leans on it
+	// its base.
+	t.Run("the catch-up", func(t *testing.T) {
+		t.Parallel()
+		kept, first, second := twoDependent(t)
+		_, err := kept.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: first.ID}, nil)
+		require.NoError(t, err)
+		_, err = kept.record.SweepPushedPacks(t.Context(), time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		kept.requireNoPack(t, first.ID)
+		kept.loseRepository(t)
+		path := kept.application.Execution.Remote.Path(kept.project)
+		require.NoError(t, kept.application.Execution.Remote.Ensure(t.Context(), kept.project))
+		kept.caller.Git("push", "--quiet", path, first.Commit+":refs/pins/"+first.ID.String())
+		kept.manyRefs(t, 35000)
+		listed := kept.caller.Git("-C", path, "for-each-ref", "--format=%(refname) %(objectname) %(tree)", "refs/accepted/")
+		require.Greater(t, len(listed), 4<<20, "the pin comes after it")
+
+		require.NoError(t, kept.catchUp(t, nil).Lead(t.Context()))
+
+		require.Equal(t, model.RunStateQueued, kept.run(t, second.ID).State)
+	})
+	t.Run("housekeeping", func(t *testing.T) {
+		t.Parallel()
+		kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+		require.NoError(t, kept.application.Execution.Remote.Ensure(t.Context(), kept.project))
+		kept.manyRefs(t, 85000)
+		path := kept.application.Execution.Remote.Path(kept.project)
+		require.Greater(t, len(kept.caller.Git("-C", path, "for-each-ref", "--format=%(refname)", "refs/accepted/")), 4<<20)
+
+		runs, err := kept.application.Execution.Remote.RunRefs(t.Context(), kept.project)
+
+		require.NoError(t, err)
+		require.Len(t, runs, 85000)
+	})
+}
+
+// manyRefs writes count accepted refs of runs nobody knows into the project's repository, which
+// holds the commit they name.
+func (k *keeping) manyRefs(t *testing.T, count int) {
+	t.Helper()
+	path := k.application.Execution.Remote.Path(k.project)
+	k.caller.Write("main.go", "package main // independent\n")
+	other := k.snapshot(t, "")
+	k.caller.Git("push", "--quiet", path, other+":refs/heads/seed")
 	var refs strings.Builder
-	for number := range 85000 {
+	for number := range count {
 		fmt.Fprintf(&refs, "%s refs/accepted/01912345-1234-7000-8000-%012x\n", other, number)
 	}
 	require.NoError(t, os.WriteFile(path+"/packed-refs", []byte(refs.String()), 0o600))
-
-	require.NoError(t, kept.catchUp(t, nil).Lead(t.Context()))
-
-	require.Equal(t, model.RunStateQueued, kept.run(t, second.ID).State)
-	// Housekeeping reads the same listing.
-	runs, err := remote.RunRefs(t.Context(), kept.project)
-	require.NoError(t, err)
-	require.Greater(t, len(runs), 85000)
 }
 
 // A list of missing objects beyond 4 MiB is read to its end: the object named after it keeps the
