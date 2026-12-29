@@ -227,10 +227,11 @@ func TestAHangingLookForAnotherRunsCommitStarvesNoReplay(t *testing.T) {
 	}, testapplication.AwaitDeadline, 10*time.Millisecond)
 }
 
-// countedListings counts the repository's listings in flight.
+// countedListings holds every listing until released, and counts those it holds.
 type countedListings struct {
 	*git.Repositories
 	live, peak atomic.Int32
+	released   chan struct{}
 }
 
 func (r *countedListings) RunCommits(ctx context.Context, project uuid.UUID) (map[uuid.UUID]git.RunCommit, error) {
@@ -238,7 +239,12 @@ func (r *countedListings) RunCommits(ctx context.Context, project uuid.UUID) (ma
 	defer r.live.Add(-1)
 	for seen := r.peak.Load(); live > seen && !r.peak.CompareAndSwap(seen, live); seen = r.peak.Load() {
 	}
-	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room for the others to meet it; a later one passes too
+	select {
+	case <-r.released:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // room for the later listings to meet: they are not held
 	return r.Repositories.RunCommits(ctx, project)
 }
 
@@ -263,12 +269,19 @@ func TestTheLastLooksShareTheDisksPlaces(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.RemoveAll(remote.Path(other.ID)))
 	}
-	listings := &countedListings{Repositories: remote}
+	listings := &countedListings{Repositories: remote, released: make(chan struct{})}
 	caughtUp, _ := steppedCatchUp(t, kept, &service.CatchUpOptions{Remote: listings})
+	led := make(chan error, 1)
+	go func() { led <- caughtUp.Lead(t.Context()) }()
 
-	require.NoError(t, caughtUp.Lead(t.Context()))
+	// Four list at once while another project waits for a place, or a fifth lists beside them.
+	require.Eventually(t, func() bool {
+		return listings.live.Load() > 4 || listings.live.Load() == 4 && parked("(*projectCatchUp).passes(", "chan send") > 0
+	}, testapplication.AwaitDeadline, 5*time.Millisecond)
+	close(listings.released)
 
-	require.LessOrEqual(t, listings.peak.Load(), int32(4))
+	require.NoError(t, testapplication.Receive(t, led, testapplication.AwaitDeadline, "the catch-up"))
+	require.Equal(t, int32(4), listings.peak.Load())
 }
 
 // listingFailsAdmitted is a repository whose listing fails while the admission of a run is held,

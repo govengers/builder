@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -38,9 +39,27 @@ func (d *dialled) wrap(dial pgconn.DialFunc) pgconn.DialFunc {
 			d.mutex.Lock()
 			d.connections = append(d.connections, connection)
 			d.mutex.Unlock()
+			connection = lateToHearOfAWarning{connection}
 		}
 		return connection, err
 	}
+}
+
+// noConfirmation is what the database warns of while the second instance confirms nothing.
+const noConfirmation = "the standby did not confirm"
+
+// lateToHearOfAWarning is a connection whose client reads a warned commit's answer late. The
+// database has committed by then, so the change feed reads the row and asks to have it told before
+// the leader knows of the doubt: what a busy machine does now and then, here each time. A server
+// that told it without a confirmation would be caught; a right one passes however late this is.
+type lateToHearOfAWarning struct{ net.Conn }
+
+func (c lateToHearOfAWarning) Read(buffer []byte) (int, error) {
+	read, err := c.Conn.Read(buffer)
+	if bytes.Contains(buffer[:read], []byte(noConfirmation)) {
+		time.Sleep(700 * time.Millisecond) //nolint:forbidigo // the fault injected: a slow client, not a wait for anything
+	}
+	return read, err
 }
 
 // cut breaks them all and refuses new ones until again: pgx asks the database over a connection of
@@ -105,15 +124,24 @@ func unwelcomedToDoubt(t *testing.T) *doubted {
 }
 
 // commitInDoubt has write's commit, the first that leaves a row of table as condition says, end in
-// doubt as how does, and returns once the leader paused and the row reads as written.
+// doubt as how does, and returns once the leader paused and the row reads as written. From that
+// commit on the second instance confirms nothing, so no commit of the leadership made to tell an
+// agent of the row counts (B162); it confirms again once this returns.
 func (d *doubted) commitInDoubt(t *testing.T, how, table, condition string, write func()) {
 	t.Helper()
-	body := `RAISE WARNING 'the standby did not confirm';`
+	d.execute(t, "CREATE TABLE unconfirmed (since bigint NOT NULL DEFAULT txid_current())")
+	d.execute(t, `CREATE FUNCTION unconfirm() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+		IF EXISTS (SELECT 1 FROM unconfirmed WHERE since <> txid_current()) THEN RAISE WARNING '`+noConfirmation+`'; END IF; RETURN NULL; END $$`)
+	d.execute(t, `CREATE CONSTRAINT TRIGGER unconfirm AFTER UPDATE ON leadership
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION unconfirm()`)
+	// The commit in doubt itself is not warned by unconfirm: one held for a broken connection would
+	// be aborted by a message it cannot send.
+	body := `RAISE WARNING '` + noConfirmation + `';`
 	if how == broken {
 		body = `PERFORM pg_advisory_xact_lock(4848);`
 		d.execute(t, "SELECT pg_advisory_lock($1)", doubtLock)
 	}
-	d.execute(t, `CREATE FUNCTION doubt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+body+` RETURN NULL; END $$`)
+	d.execute(t, `CREATE FUNCTION doubt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO unconfirmed DEFAULT VALUES; `+body+` RETURN NULL; END $$`)
 	d.execute(t, `CREATE CONSTRAINT TRIGGER doubt AFTER INSERT OR UPDATE ON `+table+
 		` DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (`+condition+`) EXECUTE FUNCTION doubt()`)
 	written := make(chan struct{})
@@ -141,6 +169,7 @@ func (d *doubted) commitInDoubt(t *testing.T, how, table, condition string, writ
 		return err == nil && shown
 	}, testapplication.AwaitDeadline, 10*time.Millisecond, "the row in doubt")
 	d.execute(t, "DROP TRIGGER doubt ON "+table)
+	d.execute(t, "DROP TRIGGER unconfirm ON leadership")
 }
 
 func (d *doubted) execute(t *testing.T, statement string, arguments ...any) {

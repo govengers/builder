@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
 	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/client"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
@@ -26,6 +29,7 @@ import (
 	"github.com/govengers/builder/internal/actor"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
@@ -291,11 +295,12 @@ func connect(t *testing.T, url string) *pgx.Conn {
 }
 
 // terminateLockSession ends the leader's lock session from the database's side, as its loss does.
+// With standbys that session's name ends in the lock role.
 func terminateLockSession(t *testing.T, connection *pgx.Conn, leader *leadership.Leader) {
 	t.Helper()
 	var ended bool
 	require.NoError(t, connection.QueryRow(t.Context(), `SELECT pg_terminate_backend(a.pid, 5000) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-		WHERE a.application_name = $1 AND l.locktype = 'advisory' AND l.granted
+		WHERE a.application_name IN ($1, $1 || ':k') AND l.locktype = 'advisory' AND l.granted
 		  AND l.classid = ($2::bigint >> 32)::oid AND l.objid = ($2::bigint & 4294967295)::oid`,
 		leader.ApplicationName(), leadership.LockKey).Scan(&ended))
 	require.True(t, ended)
@@ -1103,9 +1108,10 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 	holdCommits(t, observer, "AFTER INSERT ON livewire_filters", "true")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	client, gone := droppedRequests(t, application)
 	saved := make(chan error, 1)
 	go func() {
-		_, err := application.Client(t, testapplication.AdminKey).SaveFilter(ctx, &livewire.FilterRequest{
+		_, err := client.SaveFilter(ctx, &livewire.FilterRequest{
 			Resource: "runs", Name: "mine", Filter: []byte(`{"search":"builder"}`),
 		})
 		saved <- err
@@ -1114,8 +1120,9 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 
 	cancel() // the client drops the request
 	require.Error(t, testapplication.Receive(t, saved, 30*time.Second, "the dropped save's answer"))
-	// The server notices the dropped connection by its own read of it; give it that moment.
-	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a request's end has no event before its handler returns
+	// The server notices the dropped connection by its own read of it, and then ends the request.
+	testapplication.Receive(t, gone, testapplication.AwaitDeadline, "the server's end of the dropped request")
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a commit bound to the request would react now, and nothing says it did not
 	_, err := observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
 	require.NoError(t, err)
 	awaitFilters(t, observer, 1)
@@ -1201,4 +1208,23 @@ func TestAResumeDispatchesOnlyAfterItsConfirmation(t *testing.T) {
 	})
 	require.NoError(t, application.Leader.Available())
 	require.Equal(t, int32(2), calls.Load(), "the first establishment failed with it")
+}
+
+// droppedRequests serves application's handler on a server of the test's own, and answers its
+// client and what hears that the context of a request that saves ended: with its handler held, only
+// its client's going ends it.
+func droppedRequests(t *testing.T, application *testapplication.Application) (*apiclient.Client, <-chan struct{}) {
+	t.Helper()
+	gone := make(chan struct{})
+	var once sync.Once
+	served := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			defer context.AfterFunc(request.Context(), func() { once.Do(func() { close(gone) }) })()
+		}
+		application.Handler.ServeHTTP(writer, request)
+	}))
+	t.Cleanup(served.Close)
+	dropped, err := apiclient.New(&client.Options{BaseURL: served.URL + controller.BasePath, APIKey: testapplication.AdminKey, HTTP: served.Client()})
+	require.NoError(t, err)
+	return dropped, gone
 }

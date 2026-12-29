@@ -19,6 +19,11 @@ import (
 // says why it is there, and every wait of an agent for a frame (FakeAgent.Next) with a time written
 // out, unless it is a bound of at least waitBound or runs in a synctest bubble,
 // whose time passes only once every goroutine of the test waits.
+//
+// A test that needs the server to have reached a state waits for the event that says so, failing when
+// it never comes, and not for a fixed time. Where a faulty server could still act late, as where the
+// event replaces such a sleep, it waits that time again after the event: a sleep also gives a late
+// fault its time to show.
 const (
 	waitBound  = 10 * time.Second
 	waitReason = "//nolint:forbidigo // "

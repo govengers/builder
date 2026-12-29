@@ -420,10 +420,17 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	if installation == uuid.Nil {
 		installation = uuid.New()
 	}
-	leader, err := leadership.New(&leadership.Options{
+	leading := &leadership.Options{
 		DatabaseURL: options.URL, Installation: installation, Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(),
 		Emitter: options.Events, Metrics: options.metrics(t), Wait: options.Wait,
-	})
+	}
+	if options.Execution.AgentStandbys {
+		// As the server: one STANDBYS wires the hub and the leader, whose confirmations are
+		// commits then (B162), and whose sessions must wait for the second instance.
+		options.URL += "&synchronous_commit=on"
+		leading.DatabaseURL, leading.Standbys, leading.Release, leading.Address = options.URL, true, "test", "example.com:8080"
+	}
+	leader, err := leadership.New(leading)
 	require.NoError(t, err)
 	require.NoError(t, leader.Acquire(t.Context()))
 	t.Cleanup(leader.Close) // after the pool's close and the application's stop, which run first

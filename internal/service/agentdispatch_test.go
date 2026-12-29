@@ -210,15 +210,39 @@ func TestACancelledRunIsSettledOnItsAgent(t *testing.T) {
 
 // An assignment whose commit lands while its agent reconnects is in the new connection's welcome:
 // the welcome waits for the agent's assignments in flight (B83).
+//
+// The server answers a hello that waited longer than it may with 1013, and the agent dials again. A
+// machine that stalls between the wait's start and the commit does the same here, so the whole
+// scenario runs again then. A server whose welcome is never woken by the commit answers 1013 each time.
 func TestAnAssignmentCommittedAcrossAReconnectIsInTheWelcome(t *testing.T) {
 	t.Parallel()
+	for range 3 {
+		data, run, err := answerAcrossACommit(t)
+		var closed *websocket.CloseError
+		if errors.As(err, &closed) && closed.Code == protocol.CloseTryAgain {
+			continue
+		}
+		require.NoError(t, err)
+		var welcome protocol.Welcome
+		require.NoError(t, protocol.Decode(data, &welcome), string(data))
+		require.Len(t, welcome.Assignments, 1, "the commit is the new connection's")
+		require.Equal(t, run, welcome.Assignments[0].Assignment)
+		return
+	}
+	t.Fatal("the hello was answered 1013 every time")
+}
+
+// answerAcrossACommit dials an agent again while the write of its assignment waits for a row lock,
+// lets the write go once the hello waits for it, and answers what the server said to that hello.
+func answerAcrossACommit(t *testing.T) (answer []byte, run uuid.UUID, err error) {
+	t.Helper()
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
 	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	first.Hello(hello)
 	_, commit := project(t, application)
-	run := requestRef(t, application, commit)
+	run = requestRef(t, application, commit)
 	holder := connect(t, application.Pool.Config().ConnString())
 	locking, err := holder.Begin(t.Context())
 	require.NoError(t, err)
@@ -228,18 +252,23 @@ func TestAnAssignmentCommittedAcrossAReconnectIsInTheWelcome(t *testing.T) {
 	awaitLockWaiter(t, holder)
 
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	welcomes := make(chan protocol.Welcome, 1)
-	go func() { welcomes <- again.Hello(hello) }() // the same session reconnects meanwhile
-	time.Sleep(200 * time.Millisecond)             //nolint:forbidigo // the hello reaches the hub, which waits for the write
-	require.NoError(t, locking.Rollback(t.Context()))
-
-	select {
-	case welcome := <-welcomes:
-		require.Len(t, welcome.Assignments, 1, "the commit is the new connection's")
-		require.Equal(t, run, welcome.Assignments[0].Assignment)
-	case <-time.After(20 * time.Second):
-		t.Fatal("no welcome")
+	again.Send(hello) // the same session reconnects meanwhile
+	deadline := time.Now().Add(testapplication.AwaitDeadline)
+	answered := false
+	for !answered && !application.Execution.Dispatcher.WelcomeAwaitsWrites() {
+		require.True(t, time.Now().Before(deadline), "the hello neither waits for the write nor is answered")
+		answer, err = again.Next(time.Millisecond) //nolint:forbidigo // the pace of a loop; a server that does not wait answers now, without the run
+		answered = !errors.Is(err, testapplication.ErrNoFrame)
 	}
+	if !answered {
+		// Far below the server's bound of the wait, so a welcome that waits is still waiting after it.
+		time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a welcome that gives up the wait early answers now, and nothing says it did not
+	}
+	require.NoError(t, locking.Rollback(t.Context()))
+	if !answered {
+		answer, err = again.Next(testapplication.AwaitDeadline)
+	}
+	return answer, run, err
 }
 
 // A verdict counts only from the run's own agent: another agent's report of the run and its fence
@@ -549,8 +578,14 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	url := maintained.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
+	failed := make(chan struct{})
+	var once sync.Once
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
+		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration {
+			once.Do(func() { close(failed) }) // asked only after a failed attempt
+			return time.Second                // the ladder's first rung
+		}},
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
@@ -574,7 +609,8 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	require.NoError(t, err)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // the verdict's first attempts fail on the pause
+	testapplication.Receive(t, failed, testapplication.AwaitDeadline, "the verdict's first attempt fails on the pause")
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // whatever the failure sets off besides has this long
 
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)

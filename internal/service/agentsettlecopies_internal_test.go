@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,7 +208,8 @@ func TestSettledsThatWaitAtOnceShareOneConfirmation(t *testing.T) {
 	for range 50 {
 		go ask()
 	}
-	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // all fifty are to have asked: nothing says so
+	require.Eventually(t, func() bool { return waitingForConfirmation(dispatch) == 51 }, 10*time.Second, time.Millisecond, "all have asked")
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // a commit beside the one under way would begin now, which nothing else says
 
 	release <- struct{}{}
 	require.NoError(t, <-answered)
@@ -246,4 +250,25 @@ func (u untilEnded) Confirm(ctx context.Context) error {
 	close(u.entered)
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// waitingForConfirmation counts the goroutines that wait in the dispatch's confirmRead for a
+// commit, which nothing else says.
+func waitingForConfirmation(dispatch *AgentDispatch) (count int) {
+	stacks := make([]byte, 1<<20)
+	for {
+		if written := runtime.Stack(stacks, true); written < len(stacks) {
+			stacks = stacks[:written]
+			break
+		}
+		stacks = make([]byte, 2*len(stacks))
+	}
+	asking := fmt.Sprintf("(*AgentDispatch).confirmRead(%p", dispatch)
+	for stack := range strings.SplitSeq(string(stacks), "\n\n") {
+		state, _, _ := strings.Cut(stack, "\n")
+		if strings.Contains(stack, asking) && (strings.Contains(state, "[select") || strings.Contains(state, "[chan receive")) {
+			count++
+		}
+	}
+	return count
 }
