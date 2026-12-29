@@ -19,6 +19,9 @@ coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testda
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
 e2e_inputs := "test/e2e hack/e2e-suite.sh"
+# The end-to-end server counts what the suite covers of it; part-takeover, whose figure nothing reads, builds without,
+# set by the environment so that the recipes its build starts see it too
+e2e_cover := env("E2E_COVER", "-cover")
 # The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
 # harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
 browser_specs := "ui/e2e"
@@ -204,7 +207,8 @@ part-unit:
     {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race {{slow_packages}} $(go list ./... | grep -v -x "$(go list ./internal/service)")
     "{{just_executable()}}" test-budget sandbox/unit.json
 
-part-takeover: test-takeover
+part-takeover:
+    E2E_COVER= "{{just_executable()}}" test-takeover
 
 # golangci-lint on its own: it was the longest of what ran beside the end-to-end suite, and they took processors from
 # each other
@@ -258,7 +262,7 @@ test-kubernetes-standbys *flags:
     @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
     BUILDER_KIND_STANDBYS=1 go test -tags kubernetes -count=1 -timeout 35m -run Standbys {{flags}} ./test/kubernetes/...
 
-# Coverage-instrumented server and compiled suite, equal bytes for equal code in the same directory: their hash says whether
+# The server, coverage-instrumented but in part-takeover, and the compiled suite, equal bytes for equal code in the same directory: their hash says whether
 # the suite has anything new to test (TST-015). Without -trimpath, so they share the build cache with vet, lint and the tests.
 # Every program is a recipe of its own, built beside the others (hack/side-by-side.sh), shortest first: a failed build of
 # any fails this recipe once all have ended, its output in a block of its own, and no test starts. What an earlier run
@@ -271,7 +275,7 @@ e2e-build:
 e2e_programs := "_e2e-fakedocker _e2e-fakeengine _e2e-cli _e2e-suite-binary _e2e-server"
 
 _e2e-server:
-    go build -cover -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
+    go build {{e2e_cover}} -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
 
 _e2e-suite-binary:
     go test -c -tags e2e -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
@@ -293,7 +297,7 @@ test-e2e-all *flags: e2e-build (_e2e-suite flags)
 _e2e-suite flags="" report="e2e":
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
     E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder E2E_FAKEENGINE={{justfile_directory()}}/sandbox/e2e-build/fakeengine GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/{{report}}.json --raw-command -- hack/e2e-suite.sh {{justfile_directory()}}/sandbox/e2e-build/e2e.test {{flags}}
-    go tool covdata percent -i=sandbox/coverage
+    if [ -n "{{e2e_cover}}" ]; then go tool covdata percent -i=sandbox/coverage; fi
     "{{just_executable()}}" test-budget sandbox/{{report}}.json
 
 # The takeover cases of the end-to-end suite, servers with standbys mostly, wait out real timeouts: they are a part of
