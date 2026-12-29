@@ -27,6 +27,7 @@ import (
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	agentprotocol "github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -321,6 +322,11 @@ func executes(t *testing.T, timeout time.Duration, play script) (execute.Result,
 	return executesOn(t, timeout, play, func(*fakeRuntime) {})
 }
 
+// roomyDisks answers that every volume has room to spare. The real one is the /tmp of the sandbox the
+// tests run in, which the whole check writes to at once: short of room for a moment, it turns a red
+// command errored (B179). A test about a full disk sets its own look in the runtime's options.
+func roomyDisks(string) (datadir.Space, error) { return roomy, nil }
+
 // executesOn is executes with the fake runtime shaped first.
 func executesOn(t *testing.T, timeout time.Duration, play script, shape func(*fakeRuntime)) (execute.Result, *fakeRuntime, []byte) {
 	t.Helper()
@@ -381,6 +387,7 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
 		Cgroups: runtime.cgroups, Logs: boundedLogs(t, data, runtime.head, runtime.tail, runtime.sync), Checkout: runtime.checkout,
 	}, time.Second, time.Millisecond)
+	options = execute.WithSpace(options, roomyDisks, time.Second)
 	if runtime.options != nil {
 		options = runtime.options(options)
 	}
