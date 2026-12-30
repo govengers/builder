@@ -147,6 +147,10 @@ type AgentDispatch struct {
 	source  UnitsSource
 	// createAssignment writes a unit's new assignment in the source's transaction (ctx's).
 	createAssignment func(ctx context.Context, assignment model.Assignment) (*model.Assignment, error)
+	// blockingProjects reads what holds back the work that goes last (B174); idle is the look of
+	// the walk under way, nil outside one (lastidle.go).
+	blockingProjects func(ctx context.Context) ([]string, error)
+	idle             *idle
 	// takeAgain writes a given-up unit's assignment held again, in the same transaction (B143).
 	takeAgain func(ctx context.Context, taken model.Assignment) (*model.Assignment, error)
 	// endErrored ends a queued run no agent is given (RunService.EndQueued).
@@ -219,6 +223,8 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
+	// yields is work of a run that goes last (B174).
+	yields bool
 	// prepares is set on a writing entry of a part that others need, session on every writing
 	// entry: the agent's it is written for.
 	prepares bool
@@ -311,7 +317,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		finishOnAgent: options.RunService.FinishOnAgent,
 		finishUnit:    options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
-		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
+		blockingProjects: options.RunService.BlockingProjects, createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
 		readAssignment:  options.RunService.AssignmentByID,
 		endedSince:      options.RunService.EndedOnAgentsSince,
 		endedUnitsSince: options.RunService.UnitAssignmentsEndedSince,
@@ -345,7 +351,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, prepares: offered.Files.Prepares, moved: offered.Moved(), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, yields: offered.Last, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, prepares: offered.Files.Prepares, moved: offered.Moved(), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -928,6 +934,7 @@ func (d *AgentDispatch) Run(ctx context.Context) error {
 	}
 	go d.recordReleases(ctx)
 	go d.watchStranded(ctx)
+	go watchIdle(ctx, d.lookLast)
 	d.assign()
 	d.confirmAllDrained()
 	<-ctx.Done()
@@ -1081,16 +1088,20 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 	var earliest time.Time
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	executing := d.executingByProject()
+	d.queue.yielding = d.yieldingByProject()
+	// chosen is the agent the walk found for a run it asked about, which the run is given to
+	chosen := map[uuid.UUID]*dispatchedAgent{}
 	routed := func(run *waitingRun) bool {
-		if granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
+		if run.yields && d.idle == nil || granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
+			return false
+		}
+		if d.idle != nil && d.keptFromLook(run, routes) {
 			return false
 		}
 		agent, until := d.route(run, routes)
+		chosen[run.run] = agent
 		if agent == nil {
-			run.waitedForImage = true
-			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
-				earliest = until
-			}
+			waitsFor(run, until, &earliest)
 		}
 		return agent != nil
 	}
@@ -1099,7 +1110,7 @@ func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 		if !found {
 			break
 		}
-		agent, _ := d.route(&next, routes)
+		agent := chosen[next.run]
 		next.last = d.warm.last(next.affinity)
 		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
@@ -1183,6 +1194,11 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		err = d.giveUpPlanning(writing, waiting, period, err)
 	}
 	result := d.afterWrite(agent, waiting, period, assigned, err)
+	d.settleWrite(we, result)
+}
+
+// settleWrite reports how a write ended and gives the slot it leaves to the next run.
+func (d *AgentDispatch) settleWrite(we *wideevent.Event, result assignResult) {
 	outcome, err := result.outcome, result.failure
 	counted := outcome
 	if outcome == assignFailed && movedMeanwhile(err) {
@@ -1190,6 +1206,11 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	}
 	d.metrics.assignments.WithLabelValues(counted).Inc()
 	switch {
+	case outcome == assignBlocked:
+		// the work that came is served now: a walk without a look gives out none of the last
+		we.String("assign.outcome", outcome).Success()
+		d.assign()
+		return
 	case outcome == assignFailed && movedMeanwhile(err):
 		// The run moved, went, or its source ended it instead of its build: it never waits again,
 		// and its slot goes to the next run.
@@ -1209,6 +1230,15 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	d.assign()
 }
 
+// waitsFor marks a run the walk found no agent for and brings earliest forward to until, when its
+// image wait ends. One that goes last and may not be taken now has waited for no image.
+func waitsFor(run *waitingRun, until time.Time, earliest *time.Time) {
+	run.waitedForImage = run.waitedForImage || !run.yields || !until.IsZero()
+	if !until.IsZero() && (earliest.IsZero() || until.Before(*earliest)) {
+		*earliest = until
+	}
+}
+
 // errOvertaken is of a period that is over: a write of it wrote nothing, a read of it does not count.
 var errOvertaken = errors.New("another leading period took over")
 
@@ -1219,6 +1249,7 @@ const (
 	assignWelcome = "in_welcome"      // the connection went: its successor's welcome delivers it
 	assignSent    = "sent"
 	assignResumed = "left_to_resume" // the leadership paused: the resume takes and delivers the build
+	assignBlocked = "blocked"        // a run that goes last, other work came meanwhile (B174)
 )
 
 // assignResult is how an assignment's write ended: of a run sent the fence and the frame's
@@ -1255,13 +1286,16 @@ func (d *AgentDispatch) afterWrite(
 		waiting.planningTries = planningTries{}
 	}
 	switch {
+	case errors.Is(err, model.ErrBlocked):
+		// work came meanwhile: the run waits again, unless it ended, for the next look (B174)
+		if !ended {
+			d.queue.add(waiting)
+		}
+		d.mutex.Unlock()
+		return assignResult{outcome: assignBlocked}
 	case err != nil:
 		if !movedMeanwhile(err) {
-			if planningFailed(err) && d.period == period {
-				waiting.planningFailedAt(time.Now())
-			}
-			d.queue.add(waiting)
-			d.retryLater()
+			d.waitAgain(waiting, period, err)
 		}
 		d.mutex.Unlock()
 		return assignResult{outcome: assignFailed, failure: err}
@@ -1287,6 +1321,16 @@ func (d *AgentDispatch) afterWrite(
 		return assignResult{outcome: assignWelcome}
 	}
 	return assignResult{outcome: assignSent, fence: assigned.Fence(), seq: seq}
+}
+
+// waitAgain puts a run whose write failed back into the queue, to be tried again after a pause; the
+// caller holds the mutex.
+func (d *AgentDispatch) waitAgain(waiting waitingRun, period uint64, err error) {
+	if planningFailed(err) && d.period == period {
+		waiting.planningFailedAt(time.Now())
+	}
+	d.queue.add(waiting)
+	d.retryLater()
 }
 
 // afterBuild takes a units run's build just written and sends it; the caller holds the mutex,

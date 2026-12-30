@@ -73,6 +73,22 @@ func requireStillWaiting(t *testing.T, application *testapplication.Application,
 // secondProject is a project "other" of secondImage, and a run of it.
 func secondProject(t *testing.T, application *testapplication.Application) (uuid.UUID, func() uuid.UUID) {
 	t.Helper()
+	id, commit := seededSecondProject(t, application)
+	return id, func() uuid.UUID { return requestOther(t, application, commit) }
+}
+
+// requestOther requests a run of the project "other" and answers its id once the server has its
+// commit.
+func requestOther(t *testing.T, application *testapplication.Application, commit string) uuid.UUID {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "other", Recipe: "check", Ref: &commit}, nil)
+	require.NoError(t, err)
+	return application.AwaitIntake(t, requested.ID).ID
+}
+
+// seededSecondProject creates the project "other" and answers its id and a commit on its origin.
+func seededSecondProject(t *testing.T, application *testapplication.Application) (uuid.UUID, string) {
+	t.Helper()
 	admin := application.Client(t, testapplication.AdminKey)
 	created, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
 		Name: "other", Image: secondImage,
@@ -84,11 +100,7 @@ func secondProject(t *testing.T, application *testapplication.Application) (uuid
 	caller.Write("main.go", "package main\n")
 	commit := caller.Snapshot()
 	caller.Git("push", "--quiet", application.Execution.Remote.Path(created.ID), commit+":refs/bases/seed")
-	return created.ID, func() uuid.UUID {
-		requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "other", Recipe: "check", Ref: &commit}, nil)
-		require.NoError(t, err)
-		return application.AwaitIntake(t, requested.ID).ID
-	}
+	return created.ID, commit
 }
 
 func TestEveryRunGoesToTheAgentWithItsImage(t *testing.T) {

@@ -94,6 +94,8 @@ type localAgents struct {
 	// a runtime that could not list them, which holds every slot.
 	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
 	unknownLeftovers bool
+	// blockingProjects reads what holds back the work that goes last (B174).
+	blockingProjects func(ctx context.Context) ([]string, error)
 }
 
 // localAgentsOptions are what localAgents needs of the dispatcher.
@@ -107,12 +109,14 @@ type localAgentsOptions struct {
 	slotsChanged func()
 	goOwned      func(work func())
 	redispatch   func(ctx context.Context, run uuid.UUID)
+	// blockingProjects reads what holds back the work that goes last (B174).
+	blockingProjects func(ctx context.Context) ([]string, error)
 }
 
 func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 	agents := &localAgents{
 		executions: options.executions, sandboxes: options.sandboxes, logs: options.logs, emitter: options.emitter, afterFunc: options.afterFunc,
-		goOwned: options.goOwned, redispatch: options.redispatch, starts: make(chan uuid.UUID), closed: make(chan struct{}),
+		goOwned: options.goOwned, redispatch: options.redispatch, blockingProjects: options.blockingProjects, starts: make(chan uuid.UUID), closed: make(chan struct{}),
 		stuck: map[uuid.UUID]uuid.UUID{},
 	}
 	scheduler, err := NewScheduler(&SchedulerOptions{Slots: options.slots, Start: agents.startExecution, Changed: options.slotsChanged})
@@ -127,7 +131,7 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 	a.scheduler.offer(waitingRun{
-		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), first: run.First,
+		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), first: run.First, yields: run.Last,
 	})
 }
 
@@ -209,14 +213,32 @@ func (a *localAgents) Reconcile(ctx, server context.Context) []error {
 	return a.reconcileSandboxes(ctx, server)
 }
 
-// Run implements Agents: executeStarts.
+// Run implements Agents: executeStarts, and the look for work that goes last (lastidle.go).
 func (a *localAgents) Run(ctx context.Context) error {
+	go watchIdle(ctx, a.lookLast)
 	a.executeStarts(ctx)
 	return nil
 }
 
 // Stop implements Agents: no start is taken any more.
 func (a *localAgents) Stop() { a.closeStarts() }
+
+// lookLast reads the record while a run that goes last waits and starts it when nothing else is
+// on its way. The record holds a run queued until its sandbox stands, so the start itself asks
+// nothing more: what arrives during the look arrived after.
+func (a *localAgents) lookLast(ctx context.Context) {
+	var err error
+	defer reportLook(a.emitter, &err)
+	waits, period := a.scheduler.lastWaits()
+	if !waits {
+		return
+	}
+	found, err := lookAt(ctx, a.blockingProjects)
+	if err == nil {
+		found.period = period
+		a.scheduler.startLast(found)
+	}
+}
 
 // reconcileSandboxes removes every leftover sandbox and workspace; a leftover the runtime does
 // not remove holds a slot (holdLeftover), a runtime that cannot be asked holds them all.

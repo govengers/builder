@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,7 +20,13 @@ type Scheduler struct {
 	mutex   sync.Mutex
 	running map[uuid.UUID]uuid.UUID // the slots' holders, each with its project
 	queue   turns
-	blocked bool
+	// idle is the look of the walk under way for work that goes last, nil outside one.
+	idle *idle
+	// period counts the calls of Pause: a look read across one is dropped.
+	period uint64
+	// yielding are the slots' holders that go last (B174).
+	yielding map[uuid.UUID]bool
+	blocked  bool
 	// paused holds every free slot while the server does not lead (B81), apart from blocked,
 	// which a runtime that cannot list its leftovers sets and clears.
 	paused bool
@@ -46,7 +53,7 @@ func NewScheduler(options *SchedulerOptions) (*Scheduler, error) {
 	if changed == nil {
 		changed = func() {}
 	}
-	return &Scheduler{slots: options.Slots, start: options.Start, changed: changed, running: map[uuid.UUID]uuid.UUID{}}, nil
+	return &Scheduler{slots: options.Slots, start: options.Start, changed: changed, running: map[uuid.UUID]uuid.UUID{}, yielding: map[uuid.UUID]bool{}}, nil
 }
 
 // Offer takes a queued run of a project: it starts at once when a slot is free and it has a turn,
@@ -101,6 +108,7 @@ func (s *Scheduler) Block(blocked bool) {
 // runs whose turn it is.
 func (s *Scheduler) Pause(paused bool) {
 	s.mutex.Lock()
+	s.period++
 	s.paused = paused
 	s.startWaiting(false)
 }
@@ -116,23 +124,51 @@ func (s *Scheduler) Hold(held bool) {
 // held says whether the free slots are held; the caller holds the mutex.
 func (s *Scheduler) held() bool { return s.blocked || s.paused || s.holding }
 
+// lastWaits says whether a run that goes last waits and may be looked for, not while paused, and
+// the leading period it is asked in.
+func (s *Scheduler) lastWaits() (waits bool, period uint64) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return !s.paused && slices.ContainsFunc(s.queue.waiting, func(run waitingRun) bool { return run.yields }), s.period
+}
+
+// startLast is a walk of a look, which may start runs that go last once no other waits, unless the
+// look turned old or was read before a pause.
+func (s *Scheduler) startLast(look *idle) {
+	s.mutex.Lock()
+	if look.fresh() && look.period == s.period {
+		s.idle = look
+	}
+	s.startWaiting(false) // unlocks
+}
+
 // startWaiting starts the runs whose turn it is in the free slots unless they are held, and
 // unlocks the mutex the caller holds before it calls Changed, which it does when changed says the
 // caller changed something or a run starts, and Start.
 func (s *Scheduler) startWaiting(changed bool) {
 	var starts []uuid.UUID
 	executing := map[uuid.UUID]int{}
-	for _, project := range s.running {
+	s.queue.yielding = map[uuid.UUID]int{}
+	for run, project := range s.running {
 		executing[project]++
+		if s.yielding[run] {
+			s.queue.countYielding(project)
+		}
 	}
 	for !s.held() && len(s.running) < s.slots {
-		next, found := s.queue.next(executing, func(*waitingRun) bool { return true })
+		next, found := s.queue.next(executing, func(run *waitingRun) bool {
+			return !run.yields || s.idle.lets(func(string) bool { return true }) // the server takes every project
+		})
 		if !found {
 			break
 		}
 		s.running[next.run] = next.project
+		if next.yields {
+			s.yielding[next.run] = true
+		}
 		starts = append(starts, next.run)
 	}
+	s.idle = nil
 	s.mutex.Unlock()
 	if changed || len(starts) > 0 {
 		s.changed()
@@ -150,6 +186,7 @@ func (s *Scheduler) Done(run uuid.UUID) {
 		return
 	}
 	delete(s.running, run)
+	delete(s.yielding, run)
 	s.startWaiting(true)
 }
 

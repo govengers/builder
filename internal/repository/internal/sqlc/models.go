@@ -211,6 +211,7 @@ type Run struct {
 	UntestedPackages   *int64
 	ExcludedPackages   *int64
 	FirstInProject     bool
+	LastOfAll          bool
 }
 
 type RunBlob struct {

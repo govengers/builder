@@ -29,8 +29,15 @@ var errPaused = errors.New("the leadership is paused")
 func (d *AgentDispatch) writeAssignment(ctx context.Context, run uuid.UUID, agent *dispatchedAgent, taken time.Time) (*model.Run, error) {
 	return d.takeRun(ctx, run, AgentTake{
 		Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key), Policy: d.agentPolicy(agent.key),
-		Build: d.buildFor(ctx),
+		Build: d.buildFor(ctx), Takes: d.takesOf(agent),
 	})
+}
+
+// takesOf is what the agent takes now, safe to ask without the mutex.
+func (d *AgentDispatch) takesOf(agent *dispatchedAgent) func(project string) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return agent.scope.Takes // of the scope as it is now
 }
 
 // writeImageMovedOnce is one attempt of the stale's write, fenced and bounded: none while the
@@ -119,7 +126,7 @@ func (d *AgentDispatch) registerRun(run model.Run, key uuid.UUID) bool {
 		d.rebindCopy(run.ID, key, current.fence, fence)
 	}
 	d.taken(run.ID)
-	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID}
+	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID, yields: run.Last}
 	if d.commands == nil {
 		d.commands = map[uuid.UUID]model.Run{}
 	}

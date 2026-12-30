@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -247,7 +248,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	var repeat *repository.Repeat
 	if run.RequestID != nil {
 		repeat = &repository.Repeat{
-			RequestedBy: caller.KeyID, RequestID: *run.RequestID, Recipe: run.Recipe, Fresh: run.Fresh, First: run.First, Commit: run.Ref, PushTokenHash: token.Hash,
+			RequestedBy: caller.KeyID, RequestID: *run.RequestID, Recipe: run.Recipe, Fresh: run.Fresh, First: run.First, Last: run.Last, Commit: run.Ref, PushTokenHash: token.Hash,
 		}
 	}
 	created, err := s.runs.Request(ctx, run.Project, repeat, func(project model.Project) (repository.NewRunParameters, error) {
@@ -255,11 +256,14 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
+		if run.Last && recipe.Units != nil { // its units' offers and the runs that go last would starve each other (B174)
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"last": fmt.Sprintf("cannot be used with recipe %s, which declares units", recipe.Name)}}
+		}
 		if reason := s.unrunnable(recipe); reason != "" {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("recipe %s %s", recipe.Name, reason)}}
 		}
 		return repository.NewRunParameters{
-			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, First: run.First, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
+			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, First: run.First, Last: run.Last, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID, RequestID: run.RequestID, Line: run.Line,
 		}, nil
 	})
@@ -829,7 +833,7 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 // carries the payload, and its guard refuses a run that ended meanwhile (B120).
 func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error) {
 	var unbuilt *model.Run
-	assigned, err := s.runs.Move(ctx, id, "assignRun", s.assignMove(take, nil, &unbuilt))
+	assigned, err := s.runs.MoveThen(ctx, id, "assignRun", s.assignMove(take, nil, &unbuilt), s.stillIdle(take.Takes))
 	if !errors.Is(err, errUnbuilt) || unbuilt == nil {
 		return assigned, err
 	}
@@ -840,7 +844,7 @@ func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (
 	if err != nil {
 		return nil, err
 	}
-	return s.runs.Move(ctx, id, "assignRun", s.assignMove(take, payload, &unbuilt))
+	return s.runs.MoveThen(ctx, id, "assignRun", s.assignMove(take, payload, &unbuilt), s.stillIdle(take.Takes))
 }
 
 // errUnbuilt is the assign move of a units run whose build payload is not answered yet.
@@ -884,8 +888,31 @@ type AgentTake struct {
 	Taken          time.Time
 	Digest         DigestOf
 	Policy         string
+	// Takes says whether the agent takes a project's work: a run that goes last is not given to
+	// it while such work is on its way (B174).
+	Takes func(project string) bool
 	// Build answers the payload of a units run's build (B120), nil where no units run is built.
 	Build func(run model.Run) (json.RawMessage, error)
+}
+
+// stillIdle is what follows the move of an assignment: it refuses a run that goes last,
+// model.ErrBlocked, while work of a project takes accepts is on its way (B174).
+func (s *RunService) stillIdle(takes func(project string) bool) func(ctx context.Context, moved model.Run) error {
+	return func(ctx context.Context, moved model.Run) error {
+		if !moved.Last || takes == nil {
+			return nil
+		}
+		blocking, err := s.BlockingProjects(ctx)
+		if err == nil && slices.ContainsFunc(blocking, takes) {
+			err = model.ErrBlocked
+		}
+		return err
+	}
+}
+
+// BlockingProjects answers the projects with work on its way (B174).
+func (s *RunService) BlockingProjects(ctx context.Context) ([]string, error) {
+	return s.runs.BlockingProjects(ctx, blocksWhileBusy, blocksWhileUnits, blocksWhileWaiting)
 }
 
 // workspaceCommit is the commit a run's workspace sits at (B67, B74): P(T) of a pushed snapshot's

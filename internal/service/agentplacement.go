@@ -16,7 +16,7 @@ const (
 
 // writtenTo is the writing entry of the run's assignment to the agent.
 func (w waitingRun) writtenTo(agent *dispatchedAgent) dispatched {
-	return dispatched{agent: agent.key, session: agent.session, project: w.project, prepares: w.prepares}
+	return dispatched{agent: agent.key, session: agent.session, project: w.project, prepares: w.prepares, yields: w.yields}
 }
 
 // placesApart is how many places busier than it is each agent counts for a run that no other
@@ -32,12 +32,12 @@ func (d *AgentDispatch) placesApart() map[uuid.UUID]int {
 		}
 	}
 	for id, run := range d.commands {
-		if run.Files.Prepares && run.Assignment != nil {
+		if run.Files.Prepares && !run.Last && run.Assignment != nil { // one that goes last pushes no other away (B174)
 			add(d.running[id].agent, run.Assignment.Session)
 		}
 	}
 	for id, written := range d.writing {
-		if _, running := d.running[id]; !running && !d.ended[id] && written.prepares {
+		if _, running := d.running[id]; !running && !d.ended[id] && written.prepares && !written.yields {
 			add(written.agent, written.session)
 		}
 	}

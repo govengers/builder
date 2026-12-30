@@ -200,8 +200,9 @@ func TestTakeoverOfALeaderKilledBeforeAStandbyHasTheLog(t *testing.T) {
 	installed.requireSound(t, run, command, followed)
 }
 
-// A run that asked to go first takes the free slot before an earlier one of its project (B174),
-// also from the next leader, which has the order only from the record.
+// A run that asked to go first takes the free slot before an earlier one of its project, and one
+// that asked to go last only after one asked later (B174), also from the next leader, which has the
+// order only from the record.
 func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 	t.Parallel()
 	command, other := held(t, 0), held(t, 0)
@@ -211,6 +212,7 @@ func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 	installed.follow(t, running, heldMarker).awaitMarker(t)
 	kept := installed.front.submit(t, installed.admin, "other").ID.String() // holds the second slot
 	installed.follow(t, kept, heldMarker).awaitMarker(t)
+	yielding := installed.front.submitAs(t, installed.admin, api.RequestRunRequest{Project: "builder", Recipe: "green", Last: new(true)}).ID
 	earlier := installed.front.submit(t, installed.admin, "green").ID
 	first := installed.front.submitAs(t, installed.admin, api.RequestRunRequest{Project: "builder", Recipe: "green", First: new(true)}).ID
 	installed.standby.awaitCopies(t)
@@ -220,7 +222,7 @@ func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 	<-installed.leader.exited
 	*installed.leader.exit = nil // killed on purpose
 	installed.requireTakeover(t, fault, killedTakeover, epoch)
-	command.release(t) // one slot, for the two that wait
+	command.release(t) // one slot, for the three that wait
 
 	read := func(id uuid.UUID) api.RunItem {
 		log, ended := installed.follow(t, id.String(), "").ended(t)
@@ -229,12 +231,14 @@ func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 		require.NoError(t, err)
 		return *stored
 	}
-	ahead, behind := read(first), read(earlier)
+	ahead, behind, last := read(first), read(earlier), read(yielding)
 	other.release(t)
 
 	require.True(t, ahead.First)
 	require.False(t, behind.First)
 	require.True(t, ahead.StartedAt.Before(*behind.StartedAt), "first at %s, the earlier one at %s", ahead.StartedAt, behind.StartedAt)
+	require.True(t, last.Last)
+	require.True(t, behind.StartedAt.Before(*last.StartedAt), "the later one at %s, the one that goes last at %s", behind.StartedAt, last.StartedAt)
 }
 
 // A key bound to projects by the API keeps its agent to them, also at the next leader, which has

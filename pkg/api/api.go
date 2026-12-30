@@ -308,7 +308,10 @@ type RunItem struct {
 	// record (design B74): green from SourceRun, an executed run, which saved SavedSeconds.
 	Fresh bool `json:"fresh"`
 	// First is a run that goes first within its project (design B174).
-	First        bool       `json:"first"`
+	First bool `json:"first"`
+	// Last is a run that goes behind all other waiting work, and waits while other work is on its
+	// way (design B174).
+	Last         bool       `json:"last"`
 	Replayed     bool       `json:"replayed"`
 	SourceRun    *uuid.UUID `json:"sourceRun"`
 	SavedSeconds *int       `json:"savedSeconds"`
@@ -534,6 +537,7 @@ type RequestRunRequest struct {
 	Ref       *string    `json:"ref,omitempty"`
 	Fresh     *bool      `json:"fresh,omitempty"`
 	First     *bool      `json:"first,omitempty"`
+	Last      *bool      `json:"last,omitempty"`
 	RequestID *uuid.UUID `json:"requestId,omitempty"`
 	Line      *string    `json:"line,omitempty"`
 }

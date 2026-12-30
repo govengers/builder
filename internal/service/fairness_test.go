@@ -120,13 +120,16 @@ type dispatchQueue struct {
 	assigned    map[uuid.UUID]protocol.Assign
 	projects    map[string]uuid.UUID
 	requests    map[string]func() uuid.UUID
+	commit      string // on the origin of projectA
+	otherCommit string // on the origin of projectB
 }
 
 func agentQueue(t *testing.T, slots int) queueUnderTest {
 	t.Helper()
 	application := onAgents(t)
 	first, commit := project(t, application)
-	second, requestSecond := secondProject(t, application)
+	second, otherCommit := seededSecondProject(t, application)
+	requestSecond := func() uuid.UUID { return requestOther(t, application, otherCommit) }
 	agent := connectAnswerAgent(t, application, "agent-1")
 	agent.Send(protocol.Pool{Type: protocol.TypePool, Generation: agent.welcome.PoolGeneration, Projects: []protocol.PoolProject{
 		{Project: first, Digests: map[string]string{firstImage: digestOfTests}},
@@ -136,7 +139,7 @@ func agentQueue(t *testing.T, slots int) queueUnderTest {
 		return application.Agents.PoolDigest(agent.key, first, firstImage) != "" && application.Agents.PoolDigest(agent.key, second, secondImage) != ""
 	}, 5*time.Second, 10*time.Millisecond)
 	return &dispatchQueue{
-		t: t, application: application, agent: agent, slots: slots, assigned: map[uuid.UUID]protocol.Assign{},
+		t: t, application: application, agent: agent, slots: slots, commit: commit, otherCommit: otherCommit, assigned: map[uuid.UUID]protocol.Assign{},
 		projects: map[string]uuid.UUID{projectA: first, projectB: second},
 		requests: map[string]func() uuid.UUID{projectA: func() uuid.UUID { return requestRef(t, application, commit) }, projectB: requestSecond},
 	}

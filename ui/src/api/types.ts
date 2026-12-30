@@ -210,6 +210,7 @@ export interface RequestRunRequest {
   ref?: string
   fresh?: boolean
   first?: boolean
+  last?: boolean
   requestId?: string
   line?: string
 }
@@ -283,6 +284,7 @@ export interface RunItem {
   stageDurations: StageDuration[] | null
   fresh: boolean
   first: boolean
+  last: boolean
   replayed: boolean
   sourceRun: string | null
   savedSeconds: number | null
