@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,7 +35,9 @@ func (l *looks) options(options testapplication.ExecutionOptions) testapplicatio
 
 // comingBetween has a run that waits for its source arrive between every look and the writes that
 // follow it, until ended: a push requested, never made, which the record counts as on its way only
-// while it is new.
+// while it is new. A look holds the mutex from before its read until the run is new again, and ended
+// takes it too: else a look under way could make the run new after ended made it old, and it would
+// hold the last work back for its whole ten minutes.
 func (l *looks) comingBetween(t *testing.T, application *testapplication.Application) (ended func()) {
 	t.Helper()
 	requested, err := application.Client(t, testapplication.AdminKey).
@@ -50,11 +53,26 @@ func (l *looks) comingBetween(t *testing.T, application *testapplication.Applica
 	}
 	old, now := age("now() - interval '11 minutes'"), age("now()")
 	old()
-	l.before.Store(&old)
-	l.after.Store(&now)
+	var look sync.Mutex
+	over := false
+	before := func() {
+		look.Lock()
+		if !over {
+			old()
+		}
+	}
+	after := func() {
+		defer look.Unlock()
+		if !over {
+			now()
+		}
+	}
+	l.before.Store(&before)
+	l.after.Store(&after)
 	return func() {
-		l.after.Store(nil)
-		l.before.Store(nil)
+		look.Lock()
+		defer look.Unlock()
+		over = true
 		old()
 		require.Equal(t, model.RunStateWaiting, awaitRun(t, application, requested.ID, func(model.Run) bool { return true }).State,
 			"it was there all along")
